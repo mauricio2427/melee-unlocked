@@ -9,6 +9,7 @@
 #include "stage_dat_safety.h"
 #include "stage_read_pin.h"
 #include "stage_graft.h"
+#include "stage_lights.h"
 #include "stage_floor_fit.h"
 
 #include "host.h"
@@ -7154,10 +7155,13 @@ bool stage_gameplay_matches(const std::vector<uint8_t>& clean, const std::vector
   return stage_safety::matches(clean, candidate, detail);
 }
 
-bool stage_online_form(const std::vector<uint8_t>& clean, const std::vector<uint8_t>& skin,
-                       std::vector<uint8_t>* online, std::string* detail, const std::string& stage_file) {
+static bool stage_online_models(const std::vector<uint8_t>& clean, const std::vector<uint8_t>& skin_file,
+                                std::vector<uint8_t>* online, std::string* detail, const std::string& stage_file) {
   std::string local;
   if (!detail) detail = &local;
+  // The skin with what it hides left undrawn: its hidden flags go back to the original's below.
+  std::vector<uint8_t> hiding = skin_file;
+  const std::vector<uint8_t>& skin = stage_safety::hide_undrawn(&hiding, stage_file) ? hiding : skin_file;
   // Every form served online also draws its floors where the collision is (stage_floor_fit.h): 20XX's
   // tilting Battlefield drew sloped platforms over flat ones online (CHARA, 11-23). A form that does
   // not is passed over; with none left the standard stage is served online, as for any refused skin.
@@ -7220,10 +7224,23 @@ bool stage_online_form(const std::vector<uint8_t>& clean, const std::vector<uint
     if (base->empty()) continue;
     std::string try_note;
     std::vector<uint8_t> out;
-    if (!stage_safety::graft_visuals(clean, *base, &out, &try_note, stage_safety::visual_only_models(stage_file),
-                                      stage_safety::same_motion_models(stage_file))) {
+    unsigned placed = 0;
+    auto graft = [&](bool place, std::vector<uint8_t>* into, std::string* why) {
+      return stage_safety::graft_visuals(clean, *base, into, why, stage_safety::visual_only_models(stage_file),
+                                         stage_safety::same_motion_models(stage_file),
+                                         stage_safety::collision_joints(stage_file), place, &placed,
+                                         stage_safety::unplayed_models(stage_file));
+    };
+    // Drawn at the skin's places first; a skin that cannot be is drawn at the original's, as before.
+    if (!graft(true, &out, &try_note) && !graft(false, &out, &try_note)) {
       if (!drawn) note = try_note;
       continue;
+    }
+    // Meshes moved to the skin's place may take a platform's art off its collision: then they stay at
+    // the original's (a custom Onett lowered two groups by 7 units, 11-23).
+    if (!floors_fit(out)) {
+      std::vector<uint8_t> kept; std::string kept_note;
+      if (graft(false, &kept, &kept_note)) { out = std::move(kept); try_note = kept_note; }
     }
     if (!stage_draw_safe(out, &try_note)) { note = "drawn over the original: " + try_note; continue; }
     if (!stage_safety::floor_art_fits(clean, out, &floor_note) ||
@@ -7263,6 +7280,20 @@ bool stage_online_form(const std::vector<uint8_t>& clean, const std::vector<uint
   }
   *detail = "drawn over the original stage's gameplay (" + note + ")";
   if (online) *online = std::move(grafted);
+  return true;
+}
+
+bool stage_online_form(const std::vector<uint8_t>& clean, const std::vector<uint8_t>& skin,
+                       std::vector<uint8_t>* online, std::string* detail, const std::string& stage_file) {
+  if (!stage_online_models(clean, skin, online, detail, stage_file)) return false;
+  // Built on the original stage, it has the original's lights: the skin's own, where the skin has others.
+  if (online && !online->empty()) {
+    std::vector<uint8_t> lit = *online;
+    if (stage_safety::skin_lights(skin, &lit) && stage_draw_safe(lit, nullptr)) {
+      *online = std::move(lit);
+      if (detail) *detail += "; the skin's lights";
+    }
+  }
   return true;
 }
 

@@ -250,7 +250,8 @@ struct Compare {
   // tree (the collision joints, Ground_801C3FA4) and every original joint keeps its place; an
   // animation reaches only the joints it has entries for (HSD_JObjAddAnimAll), so the branch is
   // drawn as it stands. Only drawing: no particle or spline joint, no gameplay table, no slot
-  // filled from another file, no joint the comparison pairs with an original one.
+  // filled from another file, no joint the comparison pairs with an original one. Its meshes may be
+  // weighted to its own joints (envelopes, HSD_JObjResolveRefsAll finds them in the same load).
   bool scenery(uint32_t y) {
     std::set<uint32_t> tables;   // every named object but images and palettes
     for (const auto& root : b.roots) {
@@ -263,20 +264,55 @@ struct Compare {
       if (!visual) tables.insert(root.second);
     }
     std::vector<uint32_t> pending{y};
+    std::set<uint32_t> branch;   // the branch's joints, by its child and next links
+    while (!pending.empty()) {
+      const uint32_t at = pending.back(); pending.pop_back();
+      if (!b.joint_offsets.count(at) || !b.bounds(at, 64) || !branch.insert(at).second) return false;   // no cycle or repeated joint
+      if (branch.size() > 16384) return false;
+      for (uint32_t k : {8u, 12u}) if (b.pointers.count(at + k)) pending.push_back(b.get(at + k));
+    }
+    // The only other fields that may name a joint: a mesh's bones (HSD_PObjDesc +20: one joint, or an
+    // envelope's lists of joint and weight).
+    std::set<uint32_t> bones;
+    size_t steps = 0;
+    const auto step = [&](uint32_t field) {
+      return ++steps < 1000000 && b.bounds(field, 4) && b.pointers.count(field) ? b.get(field) : 0u;
+    };
+    for (uint32_t j : branch) {
+      if (b.get(j + 4) & (0x20u | 0x4000u)) return false;
+      for (uint32_t d = step(j + 16); d; d = step(d + 4)) {
+        for (uint32_t p = step(d + 12); p; p = step(p + 4)) {
+          if (!b.bounds(p, 24)) return false;
+          const uint32_t type = (b.get(p + 12) >> 28) & 3u;   // POBJ_SKIN 0, SHAPEANIM 1, ENVELOPE 2
+          if (type == 0) bones.insert(p + 20);
+          if (type != 2) continue;
+          for (uint32_t l = step(p + 20); l; l += 4) {
+            const uint32_t list = step(l);
+            if (!list) break;
+            for (uint32_t e = list; step(e); e += 8) bones.insert(e);
+          }
+        }
+      }
+    }
+    if (steps >= 1000000) return false;
+    pending.assign(branch.begin(), branch.end());
     std::set<uint32_t> seen;
     while (!pending.empty()) {
       const uint32_t at = pending.back(); pending.pop_back();
       if (!b.bounds(at, 1) || tables.count(at) || backward.count(at)) return false;
-      if (!seen.insert(at).second) {
-        if (b.joint_offsets.count(at)) return false;   // no cycle or repeated joint in added scenery
-        continue;
-      }
+      if (b.joint_offsets.count(at) && !branch.count(at)) return false;   // another model's joint
+      if (!seen.insert(at).second) continue;
       if (seen.size() > 100000) return false;
       if (b.joint_offsets.count(at) && (!b.bounds(at, 64) || (b.get(at + 4) & (0x20u | 0x4000u)))) return false;
       const uint32_t n = b.extent(at);
       const auto e = b.externs.lower_bound(at);
       if (e != b.externs.end() && e->first < uint64_t(at) + n) return false;
-      for (auto p = b.pointers.lower_bound(at); p != b.pointers.end() && *p < uint64_t(at) + n; ++p) pending.push_back(b.get(*p));
+      for (auto p = b.pointers.lower_bound(at); p != b.pointers.end() && *p < uint64_t(at) + n; ++p) {
+        const uint32_t to = b.get(*p);
+        const bool link = branch.count(at) && (*p == at + 8 || *p == at + 12);
+        if (b.joint_offsets.count(to) && !link && !bones.count(*p)) return false;
+        pending.push_back(to);
+      }
     }
     for (uint32_t at : seen) if (b.joint_offsets.count(at)) added.insert(at);
     return true;
@@ -331,7 +367,9 @@ struct Compare {
     const uint32_t x = a.roots.at("map_head"), y = b.roots.at("map_head");
     if (!a.bounds(x, 48) || !b.bounds(y, 48)) return fail("stage map header is truncated");
     for (uint32_t k = 0; k < 48; k += 4) {
-      if (k == 8 || k == 24 || k == 28 || k == 40 || k == 44) continue;
+      if (k == 8 || k == 24 || k == 28 || k == 32 || k == 36 || k == 40 || k == 44) continue;
+      // +24/+28 and +32/+36 are the lists of lights (find_light_override) and light animations
+      // (Ground_801C43C4), read only while the stage's lights are made.
       // +40/+44 is the material draw-flag override list (grDatFiles_801C6228).
       if (!field(x + k, y + k)) { *reason = "map header +" + std::to_string(k) + ": " + *reason; return false; }
     }

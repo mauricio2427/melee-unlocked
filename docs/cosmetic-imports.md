@@ -19,7 +19,13 @@ model replacements with matching gameplay data can remain active online. The mod
 collision, platform transforms, stage parameters, and animation data. Unsupported archive layouts
 and replacements that change gameplay remain available offline. A conversion must retain every
 mesh in the skin: incomplete conversions use the standard stage online and show the retained mesh
-count in the Mods tab, rather than displaying missing geometry. Online
+count in the Mods tab, rather than displaying missing geometry. A mesh whose joint the skin moved,
+turned or scaled is drawn where the skin has it: the joint stays the original's and the difference
+goes into the mesh's own points. Joints that carry collision keep the original's position, and
+animated ones the original's motion, so floors stay drawn where players stand. A mesh the skin keeps
+still is not hung on a joint the original's animation moves, and one it animates around another place
+plays the skin's own animation. What the skin hides stays hidden, its lights and fog are used, and its
+floors keep the fighters' shadows. Online
 disc reads for those stage slots use the clean resource. Profile changes are frozen while an online
 search or match is active, and all changes require a restart to affect the running asset snapshot.
 

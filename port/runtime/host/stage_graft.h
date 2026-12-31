@@ -2,13 +2,16 @@
 // only the meshes changed: every joint, transform, animation, collision line, gameplay table and
 // pointer the game simulates with stays the original's, and each joint shows the skin's mesh (its
 // display lists, materials and textures) with its rendering flags. Paired envelope bindings use
-// the original bones. Supported trailing scenery and visual-only models are copied too.
+// the original bones. Supported trailing scenery and visual-only models are copied too. A mesh whose
+// joint the skin moved, turned or scaled is rewritten to be drawn where the skin draws it
+// (stage_placement.h).
 // The result is checked against the
 // original by stage_safety::matches, the same strict gameplay comparison every online stage passes,
 // so it can only be used when the simulation provably cannot tell it from the original.
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "stage_dat_safety.h"
+#include "stage_placement.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -77,6 +80,69 @@ inline bool collision_covers(const Archive& a, uint32_t ca, const Archive& b, ui
     if (!on_skin(s) || !on_skin(e) || !on_skin({(s.x + e.x) * 0.5f, (s.y + e.y) * 0.5f})) return false;
   return true;
 }
+// The materials the fighters' shadows fall on: the file lists them (map header +40/+44) and the game sets
+// one drawing flag on each as it loads (grDatFiles_801C6228). The online form keeps the original's list,
+// which names the original's materials, so the skin's own get the flag here: without it nobody's shadow
+// showed on a skin's floor online.
+inline void shadowed_materials(const Archive& b, const std::map<uint32_t, uint32_t>& moved, std::vector<uint8_t>* data) {
+  const uint32_t head = b.roots.at("map_head");
+  if (!b.bounds(head, 48) || !b.pointers.count(head + 40)) return;
+  const uint32_t list = b.get(head + 40), n = b.get(head + 44);
+  for (uint32_t i = 0; i < n && i < 4096 && b.bounds(list + i * 4, 4); ++i) {
+    if (!b.pointers.count(list + i * 4)) continue;
+    const auto at = moved.find(b.get(list + i * 4));
+    if (at != moved.end() && b.bounds(at->first, 8)) put(*data, at->second + 4, b.get(at->first + 4) | 0x04000000u);
+  }
+}
+// An animation the game plays on models the original does not have (shim/mu_skin_visual.c
+// mu_stage_skin_anims): `length` roots at `position` links after model `model`'s root.
+struct SkinAnim { uint32_t model, position, length, joint, material, loop; };
+// The table it reads them from: {model, position, length, joint animation, material animation, loop}
+// each, ended by model 0xFFFFFFFF. 0 when there are none.
+inline uint32_t skin_anim_table(std::vector<uint8_t>* data, std::set<uint32_t>* relocs, const std::vector<SkinAnim>& played) {
+  if (played.empty()) return 0;
+  data->resize((data->size() + 31) & ~size_t(31), 0);
+  const uint32_t table = (uint32_t)data->size();
+  data->resize(data->size() + (played.size() + 1) * 24, 0);
+  uint32_t at = table;
+  for (const SkinAnim& p : played) {
+    put(*data, at, p.model); put(*data, at + 4, p.position); put(*data, at + 8, p.length);
+    if (p.joint) { put(*data, at + 12, p.joint); relocs->insert(at + 12); }
+    if (p.material) { put(*data, at + 16, p.material); relocs->insert(at + 16); }
+    put(*data, at + 20, p.loop);
+    at += 24;
+  }
+  put(*data, at, 0xFFFFFFFFu);
+  return table;
+}
+// The original's archive with this data and these relocations. Its roots, externals and names stay as
+// they are; the animation table, when there is one, is named mu_skin_anim (a drawing root).
+inline std::vector<uint8_t> archive(const std::vector<uint8_t>& clean, uint32_t clean_size, const std::vector<uint8_t>& data,
+                                    const std::set<uint32_t>& relocs, uint32_t anim_table) {
+  const uint32_t np = word(clean.data() + 12), ne = word(clean.data() + 16);
+  const size_t old_tables = 32ull + clean_size + size_t(word(clean.data() + 8)) * 4;
+  std::vector<uint8_t> file(32, 0);
+  std::copy(clean.begin() + 16, clean.begin() + 32, file.begin() + 16);
+  file.insert(file.end(), data.begin(), data.end());
+  for (uint32_t r : relocs) { file.resize(file.size() + 4); put(file, file.size() - 4, r); }
+  if (anim_table) {
+    file.insert(file.end(), clean.begin() + old_tables, clean.begin() + old_tables + size_t(np) * 8);
+    file.resize(file.size() + 8, 0);
+    put(file, file.size() - 8, anim_table);
+    put(file, file.size() - 4, uint32_t(clean.size() - (old_tables + size_t(np + ne) * 8)));
+    file.insert(file.end(), clean.begin() + old_tables + size_t(np) * 8, clean.end());
+    static const char kName[] = "mu_skin_anim";
+    file.insert(file.end(), kName, kName + sizeof(kName));
+    file.resize((file.size() + 3) & ~size_t(3), 0);
+  } else {
+    file.insert(file.end(), clean.begin() + old_tables, clean.end());
+  }
+  put(file, 0, uint32_t(file.size()));
+  put(file, 4, uint32_t(data.size()));
+  put(file, 8, uint32_t(relocs.size()));
+  put(file, 12, np + (anim_table ? 1 : 0));
+  return file;
+}
 }  // namespace graft_detail
 
 // Stage models the game only draws: the stage's code starts each one's animation and does nothing
@@ -121,14 +187,151 @@ inline std::set<uint32_t> same_motion_models(std::string stage_file) {
   return {};
 }
 
+// Models whose animation the game does not start online. Fountain of Dreams, grizumi.c: 3, the stage
+// itself, in the lagless mode every online match plays (mu_gecko.c mu_lagless_fod_begin).
+inline std::set<uint32_t> unplayed_models(std::string stage_file) {
+  for (char& c : stage_file) c = (char)std::tolower((unsigned char)c);
+  const size_t slash = stage_file.find_last_of("/\\");
+  if (slash != std::string::npos) stage_file = stage_file.substr(slash + 1);
+  if (stage_file == "griz.dat" || stage_file == "griz.usd") return {3};
+  return {};
+}
+
+// The joints the stage's code gives collision to, as {model, joint number in the model}: the GrJoint
+// tables of gr*.c in the decomp (Ground_801C2ED0; a model entry's own list, +32, is read from the file).
+// Their place is where players stand and some are moved by code (Fountain of Dreams' platforms), so a
+// skin's mesh there keeps the original's.
+inline std::set<std::pair<uint32_t, uint32_t>> collision_joints(std::string stage_file) {
+  for (char& c : stage_file) c = (char)std::tolower((unsigned char)c);
+  const size_t slash = stage_file.find_last_of("/\\");
+  if (slash != std::string::npos) stage_file = stage_file.substr(slash + 1);
+  stage_file = stage_file.substr(0, stage_file.find('.'));
+  static const std::map<std::string, std::set<std::pair<uint32_t, uint32_t>>> kJoints = {
+      {"grbb", {{34, 7}, {34, 10}, {34, 14}, {34, 15}, {34, 16}, {34, 32}, {34, 35}, {34, 38}, {34, 41},
+               {34, 44}}},   // Big Blue
+      {"grcs", {{6, 1}, {6, 4}}},   // Princess Peach's Castle
+      {"grcn", {{3, 0}, {13, 0}, {14, 0}, {15, 0}, {16, 0}, {17, 0}, {18, 0}}},   // Corneria
+      {"grfs", {{1, 7}, {5, 1}, {6, 10}}},   // Fourside
+      {"grgb", {{1, 2}, {1, 3}, {1, 34}, {1, 38}, {2, 49}, {10, 0}}},   // Great Bay
+      {"grim", {{1, 0}, {2, 0}, {2, 3}, {3, 0}, {4, 0}, {4, 2}, {4, 3}, {4, 4}, {5, 0}, {6, 0}}},   // Icicle Mountain
+      {"gri1", {{3, 3}, {3, 14}, {3, 15}, {3, 16}, {3, 17}, {3, 18}, {3, 19}}},   // Mushroom Kingdom
+      {"gri2", {{1, 1}, {3, 1}, {4, 1}, {5, 0}, {6, 0}, {7, 0}, {8, 0}, {9, 0}, {10, 0}, {11, 0}, {12, 0},
+               {13, 0}, {14, 0}, {15, 0}}},   // Mushroom Kingdom II
+      {"griz", {{3, 1}, {3, 2}, {3, 3}}},   // Fountain of Dreams
+      {"grkg", {{1, 0}, {2, 2}, {10, 19}, {10, 22}, {10, 43}, {10, 44}}},   // Kongo Jungle
+      {"grkr", {{3, 12}}},   // Brinstar Depths
+      {"grnla", {{3, 0}}},   // Final Destination
+      {"grmc", {{29, 6}, {29, 8}, {29, 9}}},   // Mute City
+      {"grok", {{3, 1}, {3, 2}}},   // Kongo Jungle (N64)
+      {"grps", {{3, 0}, {4, 0}, {5, 0}, {6, 0}, {9, 0}}},   // Pokemon Stadium
+      {"grrc", {{1, 1}, {1, 7}, {1, 17}, {1, 18}, {1, 19}}},   // Rainbow Cruise
+      {"grte", {{2, 1}, {2, 2}, {2, 3}, {2, 4}, {2, 5}, {2, 6}, {2, 7}, {2, 8}, {2, 9}, {2, 10}, {2, 11},
+               {2, 16}, {2, 17}}},   // the test stage
+      {"grze", {{6, 1}, {6, 14}, {6, 21}, {7, 1}, {7, 6}}},   // Brinstar
+  };
+  const auto it = kJoints.find(stage_file);
+  return it == kJoints.end() ? std::set<std::pair<uint32_t, uint32_t>>{} : it->second;
+}
+
+// Joints whose HIDDEN flag the stage's own code sets and clears, as {model, joint number}, -1 for the
+// whole model. From gr*.c in the decomp; a stage that is not listed was not read, and hide_undrawn
+// leaves its skins alone.
+inline bool code_shown_joints(std::string stage_file, std::set<std::pair<uint32_t, int>>* out) {
+  for (char& c : stage_file) c = (char)std::tolower((unsigned char)c);
+  const size_t slash = stage_file.find_last_of("/\\");
+  if (slash != std::string::npos) stage_file = stage_file.substr(slash + 1);
+  stage_file = stage_file.substr(0, stage_file.find('.'));
+  static const std::map<std::string, std::set<std::pair<uint32_t, int>>> kShown = {
+      {"griz", {{2, 2}, {2, 3}, {4, -1}}},   // the platforms' reflections, the star (grizumi.c)
+      {"grnba", {{3, -1}}},   // the background's transition (grbattle.c)
+      {"grnla", {}},
+      {"grop", {{2, -1}}},   // the birds (groldpupupu.c)
+      {"grps", {{1, 2}, {1, 3}, {1, 4}, {1, 5}, {1, 6}, {1, 7}, {1, 8}, {1, 9}}},   // the screen (grpstadium.c)
+      {"grst", {}},
+  };
+  const auto it = kShown.find(stage_file);
+  if (it == kShown.end()) return false;
+  *out = it->second;
+  return true;
+}
+
+// What a skin hides stays hidden. A joint's HIDDEN flag also switches collision off, so online it goes
+// back to the original's, and the original art a skin had hidden (Fountain of Dreams' fountain) was
+// drawn again. The joint's drawing passes, which only drawing reads (HSD_JObjDispAll), are cleared
+// instead. Not where an animation of the skin (a visibility track) or the stage's code shows the joint.
+// Returns how many joints; `skin` is changed in place.
+inline unsigned hide_undrawn(std::vector<uint8_t>* skin, const std::string& stage_file) {
+  constexpr uint32_t kHidden = 0x10u, kPasses = 0x1C0000u;
+  std::set<std::pair<uint32_t, int>> shown;
+  if (!code_shown_joints(stage_file, &shown)) return 0;
+  Archive f{*skin};
+  if (!f.parse() || !f.roots.count("map_head")) return 0;
+  const uint32_t head = f.roots.at("map_head");
+  if (!f.bounds(head, 16) || !f.pointers.count(head + 8)) return 0;
+  const uint32_t models = f.get(head + 8), count = f.get(head + 12);
+  if (count > 256 || !f.bounds(models, uint64_t(count) * 52)) return 0;
+  const auto to = [&](uint32_t field) { return f.pointers.count(field) ? f.get(field) : 0u; };
+  std::set<uint32_t> keep, hidden;   // joints something shows; joints the skin hides
+  std::function<void(uint32_t, unsigned)> branch = [&](uint32_t j, unsigned depth) {
+    if (!f.joint_offsets.count(j) || depth > 256 || !keep.insert(j).second) return;
+    uint32_t child = to(j + 8);
+    for (uint32_t n = 0; child && n < 4096; ++n, child = to(child + 12)) branch(child, depth + 1);
+  };
+  std::function<void(uint32_t, uint32_t, unsigned)> tracks = [&](uint32_t j, uint32_t an, unsigned depth) {
+    for (uint32_t guard = 0; guard < 16384 && depth < 256 && j && an && f.bounds(an, 12); ++guard) {
+      const uint32_t animation = to(an + 8);
+      if (animation && f.bounds(animation, 16))
+        for (uint32_t t = to(animation + 8), n = 0; t && n < 64 && f.bounds(t, 20); ++n, t = to(t)) {
+          const uint8_t type = f.bytes[32ull + t + 12];
+          if (type == 11) keep.insert(j);          // HSD_A_J_NODE: this joint
+          if (type == 12) branch(j, depth);        // HSD_A_J_BRANCH: everything under it
+        }
+      tracks(to(j + 8), to(an), depth + 1);
+      an = to(an + 4); j = to(j + 12);
+    }
+  };
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t entry = models + i * 52, root = to(entry);
+    if (!root || !f.joint_offsets.count(root)) continue;
+    int number = 0;
+    std::function<void(uint32_t, unsigned)> walk = [&](uint32_t j, unsigned depth) {
+      for (uint32_t guard = 0; f.joint_offsets.count(j) && depth < 256 && number < 16384 && guard < 4096; ++guard) {
+        const int at = number++;
+        const uint32_t flags = f.get(j + 4);
+        if (shown.count({i, at}) || shown.count({i, -1})) keep.insert(j);
+        else if ((flags & kHidden) && (flags & kPasses)) hidden.insert(j);
+        if (!(flags & 0x1000u)) walk(to(j + 8), depth + 1);   // an instance's child is another branch
+        j = to(j + 12);
+      }
+    };
+    walk(root, 0);
+    if (const uint32_t list = to(entry + 4))
+      for (uint32_t n = 0; n < 256 && to(list + n * 4); ++n) tracks(root, to(list + n * 4), 0);
+  }
+  unsigned changed = 0;
+  for (uint32_t j : hidden) {
+    if (keep.count(j)) continue;
+    const uint32_t flags = f.get(j + 4) & ~kPasses;
+    for (unsigned k = 0; k < 4; ++k) (*skin)[32ull + j + 4 + k] = uint8_t(flags >> (24 - k * 8));
+    ++changed;
+  }
+  return changed;
+}
+
 // `out` gets the grafted file; `note` says what was done or why it could not be. False leaves `out`
 // empty: the caller serves the original stage, as before. `whole` (visual_only_models) are the
-// models taken from the skin whole instead of joint by joint.
+// models taken from the skin whole instead of joint by joint. With `place`, meshes whose joints the skin
+// moved are drawn where the skin has them; `standing` (collision_joints) are the joints that keep the
+// original's position. `placed` gets how many meshes were moved. `unplayed` (unplayed_models) are the
+// models whose skin meshes rest as the file has them.
 inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<uint8_t>& skin,
                           std::vector<uint8_t>* out, std::string* note, const std::set<uint32_t>& whole_in = {},
-                          const std::set<uint32_t>& same_motion = {}) {
+                          const std::set<uint32_t>& same_motion = {},
+                          const std::set<std::pair<uint32_t, uint32_t>>& standing = {}, bool place = true,
+                          unsigned* placed = nullptr, const std::set<uint32_t>& unplayed = {}) {
   using namespace graft_detail;
   out->clear();
+  if (placed) *placed = 0;
   Archive a{clean}, b{skin};
   if (!a.parse()) { *note = "the original stage file is not one this reads"; return false; }
   if (!b.parse()) { *note = "the skin's stage tables are malformed or unsupported"; return false; }
@@ -206,6 +409,47 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
     if (same) whole.insert(i);
   }
 
+  // What each file's own animations do to its joints. `held`: transform values an animation sets (bit per
+  // float: rotation, scale, translation). `moving`: joints whose values change over the animation.
+  constexpr unsigned kAll = 0x1FF;
+  using Held = std::map<uint32_t, unsigned>;
+  Held held, held_skin;
+  std::map<uint32_t, unsigned> moving, moving_skin;   // what changes, by the same bits; 16 bits up, all it sets
+  if (place) {
+    std::function<void(const Archive&, uint32_t, uint32_t, Held&, Held&, unsigned)> animated =
+        [&](const Archive& z, uint32_t j, uint32_t an, Held& into, Held& moves, unsigned depth) {
+      for (uint32_t guard = 0; guard < 16384 && depth < 256; ++guard) {   // {child, next, animation}
+        if (!z.bounds(an, 12)) return;
+        const uint32_t animation = z.pointers.count(an + 8) ? z.get(an + 8) : 0;
+        unsigned changes = 0, sets = 0;
+        if (animation && z.bounds(animation, 16))
+          for (uint32_t t = z.pointers.count(animation + 8) ? z.get(animation + 8) : 0, n = 0; t && n < 64 && z.bounds(t, 20); ++n) {
+            const uint8_t type = z.bytes[32ull + t + 12];   // 1-3 rotation, 4 a path, 5-7 position, 8-10 scale
+            const unsigned axis = type < 1 || type > 10 ? 0u : type <= 3 ? 1u << (type - 1) : type == 4 ? 0x1C0u : 1u << (type <= 7 ? type + 1 : type - 5);
+            sets |= axis;
+            if (axis) into[j] |= (axis & 0x1C0u) ? axis : kAll;   // turning about another point is another motion
+            if (type >= 1 && type <= 10 && z.pointers.count(t + 16) && z.bounds(z.get(t + 16), z.get(t + 4)) &&
+                placement::keys_change(z.bytes.data() + 32ull + z.get(t + 16), z.get(t + 4), z.bytes[32ull + t + 13], z.bytes[32ull + t + 14]))
+              changes |= type <= 3 ? 7u : type <= 7 ? 0x1C0u : 0x38u;
+            t = z.pointers.count(t) ? z.get(t) : 0;
+          }
+        if (changes) moves[j] |= changes | sets << 16;
+        if (z.pointers.count(an) && z.pointers.count(j + 8)) animated(z, z.get(j + 8), z.get(an), into, moves, depth + 1);
+        if (!z.pointers.count(an + 4) || !z.pointers.count(j + 12)) return;
+        an = z.get(an + 4); j = z.get(j + 12);
+      }
+    };
+    auto animations = [&](const Archive& z, uint32_t entry, Held& into, Held& moves) {
+      if (z.pointers.count(entry) && z.pointers.count(entry + 4))
+        for (uint32_t list = z.get(entry + 4), n = 0; n < 256 && z.pointers.count(list); ++n, list += 4)
+          animated(z, z.get(entry), z.get(list), into, moves, 0);
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+      animations(a, a.get(ha + 8) + i * 52, held, moving);
+      animations(b, b.get(hb + 8) + i * 52, held_skin, moving_skin);
+    }
+  }
+
   // 1. Pair the joints: each original joint with the skin joint at the same place, children matched by
   //    transform and flags so a removed sibling does not shift the rest. 0 = no counterpart.
   //    `tail`: nothing of the model comes after this joint's subtree but its later siblings. A skin
@@ -253,6 +497,26 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
       return true;
     };
     const bool child_tail = tail && !a.pointers.count(ja + 12);
+    // A still mesh of the skin does not go on a joint the original's animation moves: it would move with
+    // it (a custom Final Destination's platform turned with the original's ring of light). Unpaired, it is
+    // hung under the parent where the skin has it (2c, below), which takes the last subtree of the model.
+    auto strays = [&](uint32_t x, uint32_t y) {
+      return tail && moving.count(x) && !moving_skin.count(y) && b.pointers.count(y + 16) && !b.pointers.count(y + 8) &&
+             !((a.get(ja + 4) | b.get(jb + 4) | b.get(y + 4)) & kBehaviourJoint);
+    };
+    // Both animated, but around another place: while the scale or the turn changes, no one move of the mesh
+    // makes up for it (a custom Fountain of Dreams' ripples, grown over its whole pool, stayed around the
+    // original's fountain). Unpaired too, and hung with the skin's own animation (2c).
+    auto elsewhere = [&](uint32_t x, uint32_t y) {
+      if (!tail || !moving.count(x) || !moving_skin.count(y) || !b.pointers.count(y + 16) || b.pointers.count(y + 8) ||
+          ((a.get(ja + 4) | b.get(jb + 4) | b.get(y + 4)) & kBehaviourJoint)) return false;
+      const unsigned changes = moving.at(x), set = (changes & moving_skin.at(y)) >> 16;
+      unsigned differs = 0;
+      for (uint32_t k = 0; k < 9; ++k)
+        if (!(set & (1u << k)) && !(std::fabs(joint_float(a, x + 20 + k * 4) - joint_float(b, y + 20 + k * 4)) <= (k < 6 ? 0.02f : 1.0f)))
+          differs |= 1u << k;
+      return ((changes & 0x38u) && (differs & 0x1C7u)) || ((changes & 7u) && (differs & 0x1C0u));
+    };
     // Pair the children in order, the best pairing over the whole list: an exact match scores 3, the
     // same transform with other drawing flags 2, a transform within a hair 1. A greedy pass took the
     // first exact twin further on and skipped everything between: Fountain of Dreams has two identical
@@ -262,7 +526,7 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
     std::vector<size_t> skin_index(ca.size(), SIZE_MAX);
     if (!ca.empty() && !cb.empty() && ca.size() * cb.size() <= 4u * 1024 * 1024) {
       const size_t n = ca.size(), m = cb.size();
-      auto score = [&](size_t i, size_t k) { return same(ca[i], cb[k], true) ? 3 : same(ca[i], cb[k], false) ? 2 : near(ca[i], cb[k]) ? 1 : 0; };
+      auto score = [&](size_t i, size_t k) { return strays(ca[i], cb[k]) || elsewhere(ca[i], cb[k]) ? 0 : same(ca[i], cb[k], true) ? 3 : same(ca[i], cb[k], false) ? 2 : near(ca[i], cb[k]) ? 1 : 0; };
       std::vector<uint8_t> sc(n * m);
       for (size_t i = 0; i < n; ++i) for (size_t k = 0; k < m; ++k) sc[i * m + k] = (uint8_t)score(i, k);
       std::vector<uint32_t> best((n + 1) * (m + 1), 0);   // best[i][k]: ca[i..] with cb[k..]
@@ -283,6 +547,24 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
         }
       }
     }
+    // Joints the skin moved, between two that paired (or an end of the list) with as many joints on both
+    // sides: the same joints in order, their meshes drawn where the skin has them (4b). Hung at the
+    // model's end instead they were drawn after what they stand behind: a custom Fountain of Dreams'
+    // stairs showed through the glass of its fountain. The rule below covers lists of one length.
+    if (place && ca.size() != cb.size())
+      for (size_t i = 0, from = 0; i < ca.size();) {   // from: the skin's first joint after the last pair
+        if (match_of[i]) { from = skin_index[i] + 1; ++i; continue; }
+        size_t end = i;
+        while (end < ca.size() && !match_of[end]) ++end;
+        const size_t to = end < ca.size() ? skin_index[end] : cb.size(), n = end - i;
+        bool alike = to >= from && to - from == n;
+        for (size_t k = 0; k < n && alike; ++k)
+          alike = !strays(ca[i + k], cb[from + k]) && !elsewhere(ca[i + k], cb[from + k]) &&
+                  (a.get(ca[i + k] + 4) & ~kDrawFlags) == (b.get(cb[from + k] + 4) & ~kDrawFlags) &&
+                  a.pointers.count(ca[i + k] + 8) == b.pointers.count(cb[from + k] + 8);
+        for (size_t k = 0; k < n && alike; ++k) { match_of[i + k] = cb[from + k]; skin_index[i + k] = from + k; used[from + k] = true; }
+        i = end;
+      }
     for (size_t i = 0; i < ca.size(); ++i) {
       const uint32_t x = ca[i];
       uint32_t match = match_of[i];
@@ -291,7 +573,7 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
       // keeps the original's transform, so its mesh is drawn where the original's is, over the
       // original's gameplay; only the sibling counts and the non-drawing flags have to agree, and the
       // pairing stays in order.
-      if (!match && ca.size() == cb.size() && !used[i] &&
+      if (!match && ca.size() == cb.size() && !used[i] && !strays(x, cb[i]) && !elsewhere(x, cb[i]) &&
           ((a.get(x + 4) & ~kDrawFlags) == (b.get(cb[i] + 4) & ~kDrawFlags))) {
         bool in_order = true;
         for (size_t j = 0; j < ca.size() && in_order; ++j)
@@ -501,6 +783,65 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
     }
   }
 
+  // Those the skin animates, under a model's root that stays put: hung after the root instead, under a
+  // copy of it, where the game plays the skin's own animations on them (mu_skin_anim, overlay_visuals).
+  // {model, the root's copy, its joints in the skin's order, their nodes in the skin's animations}.
+  struct Leaf { uint32_t joint = 0, motion = 0, material = 0; };   // skin offsets: joint, HSD_AnimJoint, HSD_MatAnimJoint
+  struct Own { uint32_t model = 0, root = 0, skin_root = 0; std::vector<Leaf> leaves; };
+  std::vector<Own> own;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t pa = a.get(ha + 8) + i * 52, pb = b.get(hb + 8) + i * 52;
+    if (whole_from.count(i) || unplayed.count(i) || !a.pointers.count(pa) || !b.pointers.count(pb)) continue;
+    const uint32_t ra = a.get(pa), rb = b.get(pb);
+    const auto under = moved_leaves.find(ra);
+    if (under == moved_leaves.end() || a.pointers.count(ra + 12) || scenery.count(ra) || held.count(ra) || held_skin.count(rb) ||
+        a.pointers.count(ra + 60) || b.pointers.count(rb + 60)) continue;
+    // The first node of the root's children in the skin's first animation of each kind.
+    const auto first = [&](uint32_t k) -> uint32_t {
+      if (!b.pointers.count(pb + k)) return 0;
+      const uint32_t list = b.get(pb + k);
+      if (!b.pointers.count(list)) return 0;
+      const uint32_t top = b.get(list);
+      return b.bounds(top, 12) && b.pointers.count(top) ? b.get(top) : 0;
+    };
+    const auto after = [&](uint32_t node) { return node && b.pointers.count(node + 4) && b.bounds(b.get(node + 4), 12) ? b.get(node + 4) : 0u; };
+    // What a node's animation (+8) reaches, copied with it: only animation.
+    const auto playable = [&](uint32_t node) {
+      if (!node || !b.pointers.count(node + 8)) return false;
+      std::set<uint32_t> reach; std::vector<uint32_t> pending{b.get(node + 8)};
+      while (!pending.empty()) {
+        const uint32_t at = pending.back(); pending.pop_back();
+        if (at >= b.size || gameplay_b.count(at) || b.joint_offsets.count(at) || shared_root.count(at)) return false;
+        if (!reach.insert(at).second) continue;
+        if (reach.size() > 200000) return false;
+        const uint32_t n = b.extent(at);
+        const auto e = b.externs.lower_bound(at);
+        if (e != b.externs.end() && e->first < uint64_t(at) + n) return false;
+        for (auto p = b.pointers.lower_bound(at); p != b.pointers.end() && *p < uint64_t(at) + n; ++p) pending.push_back(b.get(*p));
+      }
+      copy.insert(reach.begin(), reach.end());
+      return true;
+    };
+    Own mine; mine.model = i; mine.root = ra; mine.skin_root = rb;
+    std::vector<uint32_t> still;
+    uint32_t motion = first(4), material = first(8);
+    for (uint32_t c = b.pointers.count(rb + 8) ? b.get(rb + 8) : 0, guard = 0; c && guard < 4096; ++guard) {
+      if (std::count(under->second.begin(), under->second.end(), c)) {
+        Leaf leaf; leaf.joint = c;
+        if (moving_skin.count(c)) {
+          if (playable(motion)) leaf.motion = motion;
+          if (leaf.motion && playable(material)) leaf.material = material;
+        }
+        if (leaf.motion) mine.leaves.push_back(leaf); else still.push_back(c);
+      }
+      motion = after(motion); material = after(material);
+      c = b.pointers.count(c + 12) ? b.get(c + 12) : 0;
+    }
+    if (mine.leaves.empty()) continue;
+    if (still.empty()) moved_leaves.erase(under); else under->second = still;
+    own.push_back(std::move(mine));
+  }
+
   // 2d. Pictures of texture animations: a model paired joint by joint keeps the original's material
   //     animations (their timing stays the original's), but the pictures a texture animation swaps in
   //     only draw. Where the skin's material animation has the same shape, each picture slot shows
@@ -599,9 +940,11 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
   data.resize((data.size() + 31) & ~size_t(31), 0);
 
   // 4. Relocations: the original's, the copied objects' own (moved), and each joint's new mesh.
+  shadowed_materials(b, moved, &data);
   std::set<uint32_t> relocs(a.pointers.begin(), a.pointers.end());
   std::set<uint32_t> leaf_joints;   // 2c's joints: their child and next links are set below
   for (const auto& [parent, leaves] : moved_leaves) leaf_joints.insert(leaves.begin(), leaves.end());
+  for (const auto& mine : own) for (const auto& leaf : mine.leaves) leaf_joints.insert(leaf.joint);
   for (const auto& [from, to] : moved) {
     const uint32_t n = b.extent(from);
     for (auto p = b.pointers.lower_bound(from); p != b.pointers.end() && *p < uint64_t(from) + n; ++p) {
@@ -657,6 +1000,117 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
     }
     put(data, last + 12, moved.at(leaves.front())); relocs.insert(last + 12);
   }
+  std::vector<SkinAnim> played;
+  for (const auto& mine : own) {
+    // The root's copy, then a node per joint in each animation: {child, next, animation, ...}.
+    const uint32_t n = (uint32_t)mine.leaves.size(), root = (uint32_t)data.size();
+    const uint32_t motion = root + 64, material = motion + 20 * (n + 1);
+    data.resize(((size_t)material + 12 * (n + 1) + 31) & ~size_t(31), 0);
+    const auto link = [&](uint32_t at, uint32_t target) { put(data, at, target); relocs.insert(at); };
+    std::copy(b.bytes.begin() + 32 + mine.skin_root + 20, b.bytes.begin() + 32 + mine.skin_root + 56, data.begin() + root + 20);
+    put(data, root + 4, b.get(mine.skin_root + 4));
+    link(root + 8, moved.at(mine.leaves.front().joint));
+    link(motion, motion + 20); link(material, material + 12);
+    for (uint32_t k = 0; k < n; ++k) {
+      const Leaf& leaf = mine.leaves[k];
+      const uint32_t joint = moved.at(leaf.joint), m = motion + 20 * (k + 1), t = material + 12 * (k + 1);
+      put(data, joint + 8, 0); put(data, joint + 12, 0);
+      link(m + 8, moved.at(b.get(leaf.motion + 8)));
+      if (b.bounds(leaf.motion, 20)) put(data, m + 16, b.get(leaf.motion + 16));   // flags
+      if (leaf.material) link(t + 8, moved.at(b.get(leaf.material + 8)));
+      if (k + 1 < n) { link(joint + 12, moved.at(mine.leaves[k + 1].joint)); link(m + 4, m + 20); link(t + 4, t + 12); }
+    }
+    link(mine.root + 12, root);
+    played.push_back({mine.model, 1, 1, motion, material, 0});
+  }
+  // 4b. A mesh whose joint sits elsewhere in the skin is moved to where the skin draws it. The joints stay
+  //     the original's, so what is left over between the two goes into the mesh (stage_placement.h).
+  //     Kept from the original: a joint within a hair of it (`near`, above), whatever an animation moves
+  //     (the original's plays online, and the skin's rest value is not where its own shows it), and the
+  //     position of the joints that carry collision.
+  unsigned moved_meshes = 0, unmoved_meshes = 0;
+  if (place) {
+    std::map<uint32_t, uint32_t> partner;   // joint of the new file -> the skin's joint it shows
+    for (const auto& [ja, jb] : pairs) if (jb) partner[ja] = jb;
+    for (uint32_t j : scenery_joints) partner[moved.at(j)] = j;
+    constexpr unsigned kPlace = 0x1C0;
+    std::map<uint32_t, std::vector<uint32_t>> numbered;   // model -> its original joints, as the stage code counts them
+    std::function<void(uint32_t, std::vector<uint32_t>&, unsigned)> number = [&](uint32_t j, std::vector<uint32_t>& into, unsigned depth) {
+      for (; j && depth < 256 && into.size() < 16384; j = a.pointers.count(j + 12) ? a.get(j + 12) : 0) {
+        into.push_back(j);
+        if (!(a.get(j + 4) & 0x1000u) && a.pointers.count(j + 8)) number(a.get(j + 8), into, depth + 1);
+      }
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t pa = a.get(ha + 8) + i * 52;
+      if (whole_from.count(i) || !a.pointers.count(pa)) continue;
+      number(a.get(pa), numbered[i], 0);
+      if (a.pointers.count(pa + 32))   // {collision group, model, joint}, 16 bits each
+        for (uint32_t list = a.get(pa + 32), n = 0; n < a.get(pa + 36) && n < 4096 && a.bounds(list + n * 6, 6); ++n) {
+          const uint8_t* row = a.bytes.data() + 32ull + list + n * 6;
+          const uint32_t joint = uint32_t((row[4] << 8) | row[5]);
+          if (joint < numbered[i].size()) held[numbered[i][joint]] |= kPlace;
+        }
+    }
+    for (const auto& [model, joint] : standing)
+      if (numbered.count(model) && joint < numbered[model].size()) held[numbered[model][joint]] |= kPlace;
+
+    placement::Builder file{data, relocs};
+    std::vector<std::pair<uint32_t, placement::Matrix>> to_move;   // joint, what its mesh is moved by
+    std::set<uint32_t> seen;
+    std::function<void(uint32_t, const placement::Pose&, const placement::Pose&, bool, unsigned)> visit =
+        [&](uint32_t j, const placement::Pose& parent, const placement::Pose& parent_skin, bool known, unsigned depth) {
+      for (; j && depth < 256 && seen.size() < 32768 && seen.insert(j).second; j = file.ptr(j + 12) ? file.get(j + 12) : 0) {
+        placement::Local here, there;
+        for (uint32_t k = 0; k < 9; ++k) here.v[k] = file.real(j + 20 + k * 4);
+        here.flags = file.get(j + 4);
+        there = here;
+        bool placeable = known;
+        const auto match = partner.find(j);
+        if (match != partner.end()) {
+          const uint32_t jb = match->second;
+          bool close = true;
+          for (uint32_t k = 0; k < 9; ++k) {
+            there.v[k] = joint_float(b, jb + 20 + k * 4);
+            if (!(std::fabs(there.v[k] - here.v[k]) <= (k < 6 ? 0.02 : 1.0))) close = false;
+            if (!std::isfinite(there.v[k]) || !std::isfinite(here.v[k])) placeable = false;
+          }
+          there.flags = b.get(jb + 4);
+          const unsigned keep = close ? kAll : (held.count(j) ? held.at(j) : 0u) | (held_skin.count(jb) ? held_skin.at(jb) : 0u);
+          for (uint32_t k = 0; k < 9; ++k) if (keep & (1u << k)) there.v[k] = here.v[k];
+          // Joints placed by more than their transform, or by a constraint (+60).
+          if (((here.flags | there.flags) & placement::kSpecialJoint) || file.ptr(j + 60) || b.pointers.count(jb + 60)) placeable = false;
+        } else if (here.flags & placement::kSpecialJoint) {
+          placeable = false;
+        }
+        const placement::Pose now = placement::pose(parent, here), wanted = placement::pose(parent_skin, there);
+        placement::Matrix inverse;
+        const bool mesh = match != partner.end() && !(here.flags & kBehaviourJoint) && file.ptr(j + 16) &&
+                          (j >= a.size || (mesh_of.count(j) && mesh_of.at(j) != UINT32_MAX));
+        if (mesh && placeable && placement::invert(now.world, &inverse)) {
+          const placement::Matrix relative = placement::multiply(inverse, wanted.world);
+          if (!placement::same_place(relative)) to_move.push_back({j, relative});
+        }
+        if (file.ptr(j + 8) && !(here.flags & 0x1000u)) visit(file.get(j + 8), now, wanted, placeable, depth + 1);
+      }
+    };
+    for (const auto& [i, list] : numbered) if (!list.empty()) visit(list.front(), {}, {}, true, 0);
+    for (const auto& [j, relative] : to_move) {
+      if (placement::collapsed(relative)) {
+        unhooked.insert(file.get(j + 16));
+        file.put(j + 16, 0); relocs.erase(j + 16);
+        ++moved_meshes;
+        continue;
+      }
+      const uint32_t old = file.get(j + 16), mesh = placement::move_mesh(file, old, relative);
+      if (std::getenv("MELEE_GRAFT_DEBUG"))
+        std::fprintf(stderr, "graft: mesh at joint %u (skin joint %u) %s\n", j, partner.at(j), mesh ? "moved to the skin's place" : "cannot be moved");
+      if (!mesh) { ++unmoved_meshes; continue; }
+      file.put(j + 16, mesh);
+      unhooked.insert(old);
+      ++moved_meshes;
+    }
+  }
   // Models taken whole: the original's entry points at the skin's model (its pointer slots); the
   // entry's other words stay the original's.
   std::set<uint32_t> whole_models;
@@ -696,17 +1150,8 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
 
   // 5. The archive: header, data, relocation table, then the original's root, external and string
   //    tables unchanged (they name data offsets, which the original part keeps).
-  const uint32_t np = word(clean.data() + 12);
-  const size_t old_tables = 32ull + a.size + size_t(word(clean.data() + 8)) * 4;
-  std::vector<uint8_t> file(32, 0);
-  std::copy(clean.begin() + 16, clean.begin() + 32, file.begin() + 16);
-  file.insert(file.end(), data.begin(), data.end());
-  for (uint32_t r : relocs) { file.resize(file.size() + 4); put(file, file.size() - 4, r); }
-  file.insert(file.end(), clean.begin() + old_tables, clean.end());   // roots (np entries) + strings
-  put(file, 0, uint32_t(file.size()));
-  put(file, 4, uint32_t(data.size()));
-  put(file, 8, uint32_t(relocs.size()));
-  put(file, 12, np);
+  const uint32_t anim_table = skin_anim_table(&data, &relocs, played);
+  const std::vector<uint8_t> file = archive(clean, a.size, data, relocs, anim_table);
 
   // 6. The proof: the grafted file must match the original in every gameplay respect.
   std::string why;
@@ -750,7 +1195,7 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
             std::to_string(all.size()) + " meshes retained); using the standard stage online";
     return false;
   }
-  *out = std::move(file);
+  *out = file;
   *note = std::to_string(shown) + " joints show the skin, " + std::to_string(hidden) + " the skin removed, " +
           std::to_string(kept) + " keep the original mesh; " + std::to_string(used.size()) + " of the skin's " +
           std::to_string(all.size()) + " meshes drawn";
@@ -761,7 +1206,10 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
     for (uint32_t i : whole_models) *note += " " + std::to_string(i);
     *note += " drawn whole";
   }
+  if (moved_meshes) *note += "; " + std::to_string(moved_meshes) + " moved to the skin's place";
+  if (unmoved_meshes) *note += "; " + std::to_string(unmoved_meshes) + " left at the original's place";
   *note += collision_note;
+  if (placed) *placed = moved_meshes;
   return true;
 }
 
@@ -771,8 +1219,9 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
 // simulates with; the original's meshes draw nothing (their shapes are unhooked); each skin model is
 // copied and hung after the last joint of the original model of the same number (models the skin
 // adds past the original's count after the last drawn one), where Compare::scenery allows added
-// drawing. The copies carry no particle or spline behaviour and no animation (HSD_JObjAddAnimAll
-// stops at the original's joints), so they stand where the skin put them. A skin model that reaches
+// drawing. The copies carry no particle or spline behaviour; HSD_JObjAddAnimAll stops at the
+// original's joints, so the game plays the skin's animations on them from the table mu_skin_anim, and
+// the rest stand where the skin put them. A skin model that reaches
 // a gameplay table, a slot filled from another file or another model's joint keeps the original
 // model's own meshes. matches() proves the result.
 inline bool overlay_visuals(const std::vector<uint8_t>& clean, const std::vector<uint8_t>& skin,
@@ -807,8 +1256,10 @@ inline bool overlay_visuals(const std::vector<uint8_t>& clean, const std::vector
     for (uint32_t i = 0; i < n && i < 64; ++i)
       if (z->bounds(sets + i * 12, 4) && z->pointers.count(sets + i * 12)) (z == &a ? point_a : point_b).insert(z->get(sets + i * 12));
   }
-  std::set<uint32_t> tables_b;   // the skin's named objects but images and palettes
-  for (const auto& root : b.roots) if (!visual_root(root.first)) tables_b.insert(root.second);
+  // The skin's gameplay tables: its named objects but images and palettes. A name the original stage does
+  // not have is none (the stage's code looks its tables up by name): skins name their own textures freely.
+  std::set<uint32_t> tables_b;
+  for (const auto& root : b.roots) if (!visual_root(root.first) && a.roots.count(root.first)) tables_b.insert(root.second);
   auto model_root = [](const Archive& z, uint32_t h, uint32_t i) -> uint32_t {
     const uint32_t p = z.get(h + 8) + i * 52;
     return z.pointers.count(p) ? z.get(p) : 0;
@@ -901,6 +1352,7 @@ inline bool overlay_visuals(const std::vector<uint8_t>& clean, const std::vector
     it = jt;
   }
   data.resize((data.size() + 31) & ~size_t(31), 0);
+  shadowed_materials(b, moved, &data);
   std::set<uint32_t> relocs(a.pointers.begin(), a.pointers.end());
   for (const auto& [from, to] : moved) {
     const uint32_t n = b.extent(from);
@@ -917,8 +1369,7 @@ inline bool overlay_visuals(const std::vector<uint8_t>& clean, const std::vector
   // Each copy hangs after the last joint of the original model's root chain; a skin model's own root
   // siblings come along, and the next copy follows the last of them.
   unsigned copies = 0;
-  struct Played { uint32_t model, position, length; Anim anim; };
-  std::vector<Played> played;
+  std::vector<SkinAnim> played;
   for (const auto& [i, list] : hung) {
     uint32_t tail = model_root(a, ha, i), position = 1;   // position: links from the model's root
     for (uint32_t guard = 0; guard < 4096 && a.pointers.count(tail + 12); ++guard) { tail = a.get(tail + 12); ++position; }
@@ -927,28 +1378,16 @@ inline bool overlay_visuals(const std::vector<uint8_t>& clean, const std::vector
       put(data, tail + 12, moved.at(rb)); relocs.insert(tail + 12);
       uint32_t end = rb, length = 1;
       for (uint32_t guard = 0; guard < 4096 && b.pointers.count(end + 12) && moved.count(b.get(end + 12)); ++guard) { end = b.get(end + 12); ++length; }
-      if (anim_of.count(j)) played.push_back({i, position, length, anim_of.at(j)});
+      if (anim_of.count(j)) {
+        const Anim& an = anim_of.at(j);
+        played.push_back({i, position, length, an.joint ? moved.at(an.joint) : 0, an.material ? moved.at(an.material) : 0, an.loop});
+      }
       position += length;
       tail = moved.at(end);
       ++copies;
     }
   }
-  // The table the game reads them from: {model, position, length, joint animation, material
-  // animation, loop} per copy, ended by model 0xFFFFFFFF. Named mu_skin_anim (a drawing root).
-  uint32_t anim_table = 0;
-  if (!played.empty()) {
-    data.resize((data.size() + 31) & ~size_t(31), 0);
-    anim_table = (uint32_t)data.size();
-    data.resize(data.size() + (played.size() + 1) * 24, 0);
-    for (size_t k = 0; k < played.size(); ++k) {
-      const uint32_t at = anim_table + (uint32_t)k * 24;
-      put(data, at, played[k].model); put(data, at + 4, played[k].position); put(data, at + 8, played[k].length);
-      if (played[k].anim.joint) { put(data, at + 12, moved.at(played[k].anim.joint)); relocs.insert(at + 12); }
-      if (played[k].anim.material) { put(data, at + 16, moved.at(played[k].anim.material)); relocs.insert(at + 16); }
-      put(data, at + 20, played[k].anim.loop);
-    }
-    put(data, anim_table + (uint32_t)played.size() * 24, 0xFFFFFFFFu);
-  }
+  const uint32_t anim_table = skin_anim_table(&data, &relocs, played);
   // The original meshes of every model the skin replaced draw nothing: each display object of each
   // of its joints loses its shapes (materials and textures stay, for any stage code that reads them).
   std::set<uint32_t> unhooked;
@@ -979,27 +1418,7 @@ inline bool overlay_visuals(const std::vector<uint8_t>& clean, const std::vector
     }
     data.resize((data.size() + 31) & ~size_t(31), 0);
   }
-  const uint32_t np = word(clean.data() + 12);
-  const size_t old_tables = 32ull + a.size + size_t(word(clean.data() + 8)) * 4;
-  std::vector<uint8_t> file(32, 0);
-  std::copy(clean.begin() + 16, clean.begin() + 32, file.begin() + 16);
-  file.insert(file.end(), data.begin(), data.end());
-  for (uint32_t r : relocs) { file.resize(file.size() + 4); put(file, file.size() - 4, r); }
-  const uint32_t ne = word(clean.data() + 16);
-  file.insert(file.end(), clean.begin() + old_tables, clean.begin() + old_tables + size_t(np) * 8);
-  const size_t strings_old = old_tables + size_t(np + ne) * 8;
-  if (anim_table) {
-    file.resize(file.size() + 8, 0);
-    put(file, file.size() - 8, anim_table);
-    put(file, file.size() - 4, uint32_t(clean.size() - strings_old));
-  }
-  file.insert(file.end(), clean.begin() + old_tables + size_t(np) * 8, clean.end());
-  if (anim_table) { static const char kName[] = "mu_skin_anim"; file.insert(file.end(), kName, kName + sizeof(kName)); }
-  file.resize((file.size() + 3) & ~size_t(3), 0);
-  put(file, 0, uint32_t(file.size()));
-  put(file, 4, uint32_t(data.size()));
-  put(file, 8, uint32_t(relocs.size()));
-  put(file, 12, np + (anim_table ? 1 : 0));
+  std::vector<uint8_t> file = archive(clean, a.size, data, relocs, anim_table);
   std::string why;
   if (!matches(clean, file, &why)) {
     // "model N: ...": that model keeps the original's meshes, and the rest are tried again.
