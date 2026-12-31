@@ -255,6 +255,14 @@ inline bool code_shown_joints(std::string stage_file, std::set<std::pair<uint32_
   return true;
 }
 
+// Every joint the stage's code moves, shows or hides, as code_shown_joints has them. False for a stage
+// whose code was not read.
+inline bool scripted_joints(const std::string& stage_file, std::set<std::pair<uint32_t, int>>* out) {
+  if (!code_shown_joints(stage_file, out)) return false;
+  for (const auto& [model, joint] : collision_joints(stage_file)) out->insert({model, (int)joint});
+  return true;
+}
+
 // What a skin hides stays hidden. A joint's HIDDEN flag also switches collision off, so online it goes
 // back to the original's, and the original art a skin had hidden (Fountain of Dreams' fountain) was
 // drawn again. The joint's drawing passes, which only drawing reads (HSD_JObjDispAll), are cleared
@@ -323,12 +331,14 @@ inline unsigned hide_undrawn(std::vector<uint8_t>* skin, const std::string& stag
 // models taken from the skin whole instead of joint by joint. With `place`, meshes whose joints the skin
 // moved are drawn where the skin has them; `standing` (collision_joints) are the joints that keep the
 // original's position. `placed` gets how many meshes were moved. `unplayed` (unplayed_models) are the
-// models whose skin meshes rest as the file has them.
+// models whose skin meshes rest as the file has them. With `scripted` (scripted_joints), what the skin
+// animates and the original does not plays the skin's animation (2e).
 inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<uint8_t>& skin,
                           std::vector<uint8_t>* out, std::string* note, const std::set<uint32_t>& whole_in = {},
                           const std::set<uint32_t>& same_motion = {},
                           const std::set<std::pair<uint32_t, uint32_t>>& standing = {}, bool place = true,
-                          unsigned* placed = nullptr, const std::set<uint32_t>& unplayed = {}) {
+                          unsigned* placed = nullptr, const std::set<uint32_t>& unplayed = {},
+                          const std::set<std::pair<uint32_t, int>>* scripted = nullptr) {
   using namespace graft_detail;
   out->clear();
   if (placed) *placed = 0;
@@ -921,6 +931,140 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
     }
   }
 
+  // 2e. Meshes the skin animates and the original does not: scrolling textures, lamps that blink, a
+  //     wheel added to the scenery. The game plays only the original's animations on the original's
+  //     joints, so they stood still online (custom Battlefields and Pokemon Stadiums). Hung after the
+  //     model's root under copies of their own ancestors instead, with the skin's animations of all of
+  //     them (mu_skin_anim). Only where nothing but the skin moves them: neither the original's
+  //     animations nor the stage's code touch the joint or those above it, and only animations that
+  //     loop, as the game loops these.
+  struct Painted { std::vector<uint32_t> chain; std::vector<uint32_t> motions, materials; uint32_t mesh = 0, original = 0; };
+  std::map<uint32_t, std::vector<Painted>> painted;   // model -> its meshes, chain from the root down
+  std::set<uint32_t> painted_meshes;
+  if (place && scripted) {
+    std::map<uint32_t, uint32_t> shows;   // skin joint -> the original's joint it pairs with
+    for (const auto& [ja, jb] : pairs) if (jb) shows.emplace(jb, ja);
+    std::set<uint32_t> taken;   // already hung with their own animation
+    for (const auto& mine : own) for (const auto& leaf : mine.leaves) taken.insert(leaf.joint);
+    // Animation objects reachable from here loop, and there is one (HSD_AObjDesc: flags, end, tracks).
+    const auto to_b = [&](uint32_t field) { return b.bounds(field, 4) && b.pointers.count(field) ? b.get(field) : 0u; };
+    const auto looping = [&](uint32_t animation, bool model_loops, bool* any) {
+      if (!animation) return true;
+      if (!b.bounds(animation, 16)) return false;
+      if (!to_b(animation + 8)) return true;   // no tracks: nothing plays
+      *any = true;
+      return model_loops || (b.get(animation) & 0x20000000u) != 0;
+    };
+    const auto loops_material = [&](uint32_t node, bool model_loops, bool* any) {   // HSD_MatAnimJoint: {child, next, HSD_MatAnim}
+      uint32_t guard = 0;
+      for (uint32_t m = node ? to_b(node + 8) : 0; m; m = to_b(m)) {   // {next, animation, HSD_TexAnim, render animation}
+        if (++guard > 4096 || !b.bounds(m, 16) || to_b(m + 12) || !looping(to_b(m + 4), model_loops, any)) return false;
+        for (uint32_t t = to_b(m + 8); t; t = to_b(t))
+          if (++guard > 4096 || !b.bounds(t, 12) || !looping(to_b(t + 8), model_loops, any)) return false;
+      }
+      return true;
+    };
+    // Everything from here that is copied with it: no joint, no gameplay table, no slot of another file.
+    const auto reachable = [&](uint32_t from, std::set<uint32_t>* into) {
+      std::vector<uint32_t> pending{from};
+      while (!pending.empty()) {
+        const uint32_t at = pending.back(); pending.pop_back();
+        if (at >= b.size || gameplay_b.count(at) || b.joint_offsets.count(at) || shared_root.count(at)) return false;
+        if (!into->insert(at).second) continue;
+        if (into->size() > 200000) return false;
+        const uint32_t n = b.extent(at);
+        const auto e = b.externs.lower_bound(at);
+        if (e != b.externs.end() && e->first < uint64_t(at) + n) return false;
+        for (auto p = b.pointers.lower_bound(at); p != b.pointers.end() && *p < uint64_t(at) + n; ++p) pending.push_back(b.get(*p));
+      }
+      return true;
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t pa = a.get(ha + 8) + i * 52, pb = b.get(hb + 8) + i * 52;
+      if (whole_from.count(i) || unplayed.count(i) || scripted->count({i, -1}) || !a.pointers.count(pa) || !b.pointers.count(pb)) continue;
+      const uint32_t ra = a.get(pa), rb = b.get(pb);
+      if (a.pointers.count(ra + 12) || scenery.count(ra) || point_roots.count(0x80000000u | ra) || point_roots.count(rb)) continue;
+      // The original's joints something of the game's moves: by its own animation, by a list of the file or by code.
+      std::set<uint32_t> driven;
+      std::map<uint32_t, uint32_t> material_a;   // the original's joints with a material animation
+      {
+        std::vector<uint32_t> joints;
+        std::function<void(uint32_t, unsigned)> number = [&](uint32_t j, unsigned depth) {   // as the stage code counts them
+          for (; j && depth < 256 && joints.size() < 16384; j = a.pointers.count(j + 12) ? a.get(j + 12) : 0) {
+            joints.push_back(j);
+            if (!(a.get(j + 4) & 0x1000u) && a.pointers.count(j + 8)) number(a.get(j + 8), depth + 1);
+          }
+        };
+        number(ra, 0);
+        for (uint32_t j : joints) if (moving.count(j) || a.pointers.count(j + 60)) driven.insert(j);
+        for (const auto& [model, joint] : *scripted) if (model == i && joint >= 0 && (size_t)joint < joints.size()) driven.insert(joints[(size_t)joint]);
+        if (a.pointers.count(pa + 32))
+          for (uint32_t list = a.get(pa + 32), n = 0; n < a.get(pa + 36) && n < 4096 && a.bounds(list + n * 6, 6); ++n) {
+            const uint8_t* row = a.bytes.data() + 32ull + list + n * 6;
+            const uint32_t joint = uint32_t((row[4] << 8) | row[5]);
+            if (joint < joints.size()) driven.insert(joints[joint]);
+          }
+        std::function<void(uint32_t, uint32_t, unsigned)> materials = [&](uint32_t j, uint32_t node, unsigned depth) {
+          for (uint32_t guard = 0; j && node && depth < 256 && guard < 16384 && a.bounds(node, 12); ++guard) {
+            if (a.pointers.count(node + 8)) material_a[j] = node;
+            if (a.pointers.count(node) && a.pointers.count(j + 8)) materials(a.get(j + 8), a.get(node), depth + 1);
+            node = a.pointers.count(node + 4) ? a.get(node + 4) : 0;
+            j = a.pointers.count(j + 12) ? a.get(j + 12) : 0;
+          }
+        };
+        if (a.pointers.count(pa + 8))
+          for (uint32_t list = a.get(pa + 8), n = 0; n < 256 && a.bounds(list, 4) && a.pointers.count(list); ++n, list += 4) materials(ra, a.get(list), 0);
+      }
+      const uint32_t loop_flags = to_b(pb + 40);
+      const bool model_loops = loop_flags && b.bounds(loop_flags, 1) && b.bytes[32ull + loop_flags] != 0;
+      Painted at;   // the branch being walked
+      std::function<void(uint32_t, uint32_t, uint32_t, bool, unsigned)> walk_skin =
+          [&](uint32_t c, uint32_t motion, uint32_t material, bool moves, unsigned depth) {
+        for (uint32_t guard = 0; c && guard < 16384 && depth < 64 && painted_meshes.size() < 256; ++guard) {
+          const uint32_t flags = b.get(c + 4);
+          const auto pair = shows.find(c);
+          const uint32_t ja = pair == shows.end() ? 0 : pair->second;
+          bool plays = moves, lit = false;
+          const bool free = !(flags & (kBehaviourJoint | 0x1000u)) && !b.pointers.count(c + 60) &&
+                            (!ja || (!driven.count(ja) && !(a.get(ja + 4) & (kBehaviourJoint | 0x1000u)))) &&
+                            looping(motion ? to_b(motion + 8) : 0, model_loops, &plays);
+          if (free) {
+            at.chain.push_back(c); at.motions.push_back(motion); at.materials.push_back(material);
+            const uint32_t mesh = to_b(c + 16);
+            const auto shown_by = ja ? mesh_of.find(ja) : mesh_of.end();
+            const bool drawn = ja ? shown_by != mesh_of.end() && shown_by->second == mesh && !folded.count(ja) && !material_a.count(ja)
+                                  : scenery_joints.count(c) && !taken.count(c);
+            if (mesh && drawn && loops_material(material, model_loops, &lit) && (lit || (plays && !ja))) {
+              std::set<uint32_t> reach;
+              bool ok = reachable(mesh, &reach);
+              for (size_t k = 0; ok && k < at.chain.size(); ++k) if (at.motions[k] && to_b(at.motions[k] + 8)) ok = reachable(to_b(at.motions[k] + 8), &reach);
+              if (ok && lit) ok = reachable(to_b(material + 8), &reach);
+              if (ok) {
+                Painted p = at; p.mesh = mesh; p.original = ja;
+                if (!lit) p.materials.back() = 0;
+                painted[i].push_back(std::move(p));
+                painted_meshes.insert(mesh);
+                copy.insert(reach.begin(), reach.end());
+                if (ja) mesh_of[ja] = UINT32_MAX;
+              }
+            }
+            if (to_b(c + 8)) walk_skin(to_b(c + 8), motion ? to_b(motion) : 0, material ? to_b(material) : 0, plays, depth + 1);
+            at.chain.pop_back(); at.motions.pop_back(); at.materials.pop_back();
+          }
+          motion = motion ? to_b(motion + 4) : 0; material = material ? to_b(material + 4) : 0;
+          if (motion && !b.bounds(motion, 20)) motion = 0;
+          if (material && !b.bounds(material, 12)) material = 0;
+          c = depth ? to_b(c + 12) : 0;   // the root's own siblings are another matter (added scenery there is not taken here)
+        }
+      };
+      const auto first = [&](uint32_t k, uint32_t size) {
+        const uint32_t list = to_b(pb + k), top = list ? to_b(list) : 0;
+        return top && b.bounds(top, size) ? top : 0u;
+      };
+      walk_skin(rb, first(4, 20), first(8, 12), false, 0);
+    }
+  }
+
   // 3. Lay the copied objects out after the original data: contiguous runs stay together, and each
   //    keeps its position modulo 32 (texture data must stay 32-byte aligned).
   std::vector<uint8_t> data(clean.begin() + 32, clean.begin() + 32 + a.size);
@@ -1023,6 +1167,38 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
     }
     link(mine.root + 12, root);
     played.push_back({mine.model, 1, 1, motion, material, 0});
+  }
+  for (const auto& [model, meshes] : painted) {
+    // Each mesh's ancestors and itself, one under the other, side by side after the model's root; the
+    // same shape in both animations.
+    const uint32_t ra = a.get(a.get(ha + 8) + model * 52);
+    uint32_t last = ra, position = 1;
+    if (relocs.count(ra + 12)) { last = word(data.data() + ra + 12); ++position; }   // 2c's, above
+    const auto link = [&](uint32_t at, uint32_t target) { put(data, at, target); relocs.insert(at); };
+    uint32_t first_motion = 0, first_material = 0, motion_before = 0, material_before = 0;
+    for (const Painted& p : meshes) {
+      const uint32_t n = (uint32_t)p.chain.size(), joints = (uint32_t)((data.size() + 31) & ~size_t(31));
+      const uint32_t motions = joints + 64 * n, materials = motions + 20 * n;
+      data.resize(((size_t)materials + 12 * n + 31) & ~size_t(31), 0);
+      for (uint32_t k = 0; k < n; ++k) {
+        const uint32_t from = p.chain[k], j = joints + 64 * k, m = motions + 20 * k, t = materials + 12 * k;
+        put(data, j + 4, b.get(from + 4));
+        std::copy(b.bytes.begin() + 32 + from + 20, b.bytes.begin() + 32 + from + 56, data.begin() + j + 20);
+        if (p.motions[k]) {
+          if (b.pointers.count(p.motions[k] + 8)) link(m + 8, moved.at(b.get(p.motions[k] + 8)));
+          put(data, m + 16, b.get(p.motions[k] + 16));
+        }
+        if (k + 1 < n) { link(j + 8, j + 64); link(m, m + 20); link(t, t + 12); continue; }
+        link(j + 16, moved.at(p.mesh));
+        if (p.materials[k]) link(t + 8, moved.at(b.get(p.materials[k] + 8)));
+        if (!p.original) { put(data, moved.at(from) + 16, 0); relocs.erase(moved.at(from) + 16); }   // its place in the added scenery
+      }
+      link(last + 12, joints); last = joints;
+      if (motion_before) { link(motion_before + 4, motions); link(material_before + 4, materials); }
+      else { first_motion = motions; first_material = materials; }
+      motion_before = motions; material_before = materials;
+    }
+    played.push_back({model, position, (uint32_t)meshes.size(), first_motion, first_material, 0});
   }
   // 4b. A mesh whose joint sits elsewhere in the skin is moved to where the skin draws it. The joints stay
   //     the original's, so what is left over between the two goes into the mesh (stage_placement.h).
@@ -1160,6 +1336,7 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
   // How much of the skin's look made it: its meshes that found a place, of all it has.
   std::set<uint32_t> used, all;
   for (const auto& [ja, m] : mesh_of) if (m != UINT32_MAX) used.insert(m);
+  used.insert(painted_meshes.begin(), painted_meshes.end());
   for (uint32_t j : b.joint_offsets)
     if (!(b.get(j + 4) & kBehaviourJoint) && b.pointers.count(j + 16)) all.insert(b.get(j + 16));
   for (const auto* joints : {&whole_joints, &scenery_joints})   // models taken whole and added scenery draw every mesh they have
@@ -1207,6 +1384,7 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
     for (uint32_t i : whole_models) *note += " " + std::to_string(i);
     *note += " drawn whole";
   }
+  if (!painted_meshes.empty()) *note += "; " + std::to_string(painted_meshes.size()) + " play the skin's animation";
   if (moved_meshes) *note += "; " + std::to_string(moved_meshes) + " moved to the skin's place";
   if (unmoved_meshes) *note += "; " + std::to_string(unmoved_meshes) + " left at the original's place";
   *note += collision_note;

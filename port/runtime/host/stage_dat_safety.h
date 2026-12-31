@@ -414,6 +414,18 @@ inline bool visual_root(const std::string& name) {
   // overlay_visuals); no stage code reads it.
   return name == "map_texg" || name == "mu_skin_anim";
 }
+// The lights the fighters are drawn with (the root map_plit, ftCo_8009F4A4): lights and their animations,
+// drawing only, so a skin may bring its own. Only a list the game can make: it stops on an empty one.
+inline bool fighter_lights(const std::string& name) { return name == "map_plit"; }
+inline bool usable_lights(const Archive& z, uint32_t list) {
+  const auto to = [&](uint32_t field) { return z.bounds(field, 4) && z.pointers.count(field) ? z.get(field) : 0u; };
+  uint32_t n = 0;
+  for (; n < 64 && to(list + n * 4); ++n) {   // each {light, its animations}
+    const uint32_t entry = to(list + n * 4), light = to(entry);
+    if (!z.bounds(entry, 8) || !light || !z.bounds(light, 28) || z.joint_offsets.count(light)) return false;
+  }
+  return n && n < 64;
+}
 inline bool matches(const std::vector<uint8_t>& clean, const std::vector<uint8_t>& candidate, std::string* reason,
                     const std::set<uint32_t>& drawn_only = {}) {
   Archive a{clean}, b{candidate};
@@ -425,6 +437,10 @@ inline bool matches(const std::vector<uint8_t>& clean, const std::vector<uint8_t
     if (root.first == "map_head" || visual_root(root.first)) continue;
     const auto other = b.roots.find(root.first);
     if (other == b.roots.end()) { *reason = "stage gameplay symbol is missing: " + root.first; return false; }
+    if (fighter_lights(root.first)) {
+      if (!usable_lights(b, other->second)) { *reason = "the fighters' lights are malformed"; return false; }
+      continue;
+    }
     Compare gameplay{a,b,reason}; gameplay.allow_visual=false;
     if (!gameplay.object(root.second, other->second)) { *reason = root.first + ": " + *reason; return false; }
   }
@@ -455,6 +471,7 @@ inline bool restore_gameplay(const std::vector<uint8_t>& clean, const std::vecto
     if (root.first == "map_head" || visual_root(root.first)) continue;
     const auto other = b.roots.find(root.first);
     if (other == b.roots.end()) { whole = false; continue; }
+    if (fighter_lights(root.first)) continue;
     Compare gameplay{a, b, reason}; gameplay.allow_visual = false; gameplay.repair = &fixed;
     if (!gameplay.object(root.second, other->second)) whole = false;
   }

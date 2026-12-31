@@ -449,6 +449,58 @@ int main(int argc,char** argv) {
     check(matches(stage,out,&reason),"with the original's gameplay");
   }
   {
+    // A texture the skin scrolls and the original does not: drawn from a copy after the model's root, where
+    // the game plays the skin's animation. Only where nothing of the game's touches the joint.
+    using namespace host::cosmetics::stage_safety;
+    const auto scroll=[](std::vector<uint8_t>& s, bool loops) {   // model 0's root: {child,next,material}, {next,animation,texture,render}
+      const uint32_t at=grow(s,128), node=at+8, material=at+20, texture=at+36, animation=at+60, track=at+76, keys=at+96;
+      put(s,32+animation,loops?0x20000000u:0u); s[32+track+12]=1; put(s,32+track+4,4);
+      pointer(s,0x048,at); pointer(s,at,node); pointer(s,node+8,material); pointer(s,material+8,texture);
+      pointer(s,texture+8,animation); pointer(s,animation+8,track); pointer(s,track+16,keys);
+      return material;
+    };
+    const auto played=[](const std::vector<uint8_t>& s) { Archive z{s}; return z.parse() && z.roots.count("mu_skin_anim")!=0; };
+    const std::set<std::pair<uint32_t,int>> free, root_moved{{0,0}}, model_shown{{0,-1}};
+    const auto stage=floor_stage(0,true); auto skin=stage, once=stage; scroll(skin,true); scroll(once,false);
+    std::vector<uint8_t> out; std::string note;
+    const auto graft=[&](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, const std::set<std::pair<uint32_t,int>>* code, const std::set<uint32_t>& unplayed={}) {
+      return graft_visuals(a,b,&out,&note,{},{},{},true,nullptr,unplayed,code) && matches(a,out,&reason);
+    };
+    check(graft(stage,skin,&free) && played(out) && note.find("1 play the skin's animation")!=std::string::npos,"a texture only the skin scrolls plays");
+    Archive z{out}; check(z.parse(),"the form reads");
+    const uint32_t copy=z.get(0x080+12), table=z.roots.count("mu_skin_anim")?z.roots.at("mu_skin_anim"):0;
+    check(copy && z.get(copy+16) && !z.get(0x080+16),"its mesh is drawn from the copy, once");
+    check(z.get(table)==0 && z.get(table+4)==1 && z.get(table+8)==1 && z.get(z.get(table+16)+8) && z.get(table+24)==0xFFFFFFFFu,"one row, with its material animation");
+    check(graft(stage,skin,nullptr) && !played(out),"not on a stage whose code was not read");
+    check(graft(stage,skin,&root_moved) && !played(out),"nor on a joint the stage's code moves");
+    check(graft(stage,skin,&model_shown) && !played(out),"nor in a model it shows and hides");
+    check(graft(stage,skin,&free,{0}) && !played(out),"nor in one it does not animate online");
+    check(graft(stage,once,&free) && !played(out),"nor an animation that plays once");
+    check(graft(skin,skin,&free) && !played(out),"nor where the original has its own");
+    auto turning=floor_stage(0,true), on_it=turning; hang(turning); on_it=turning; turn_child(turning,1.0f); turn_child(on_it,1.0f);
+    const uint32_t material=scroll(on_it,true), node=material-12, below=grow(on_it,12);
+    pointer(on_it,node,below); pointer(on_it,below+8,material); put(on_it,32+node+8,0);
+    check(graft(turning,on_it,&free) && !played(out),"nor on a joint the original's animation moves");
+  }
+  {
+    // The lights the fighters are drawn with are the skin's; an empty list, which stops the game, is refused.
+    using namespace host::cosmetics::stage_safety;
+    const auto lit=[](uint32_t colour, bool empty) {
+      auto s=floor_stage(0,true); const uint32_t at=grow(s,96), entry=at+16, light=at+32;
+      put(s,32+light+12,colour); pointer(s,entry,light); if(!empty) pointer(s,at,entry); else pointer(s,at+8,entry);
+      name_object(s,"map_plit",at); return s;
+    };
+    const auto stage=lit(0xFFFFFFFFu,false), dusk=lit(0xFF8040FFu,false), none=lit(0xFF8040FFu,true);
+    check(matches(stage,dusk,&reason),"the fighters' lights are drawing");
+    check(!matches(stage,none,&reason),"an empty list of lights is refused");
+    auto form=stage; unsigned changed=0;
+    check(!skin_lights(stage,&form) && form==stage,"the same fighters' lights change nothing");
+    check(!skin_lights(none,&form) && form==stage,"nor does an empty list");
+    check(skin_lights(dusk,&form,&changed) && changed==1,"the skin's fighters' lights are taken");
+    Archive z{form}; check(z.parse() && z.get(z.get(z.get(z.roots.at("map_plit")))+12)==0xFF8040FFu,"by their name");
+    check(matches(stage,form,&reason),"with the original's gameplay");
+  }
+  {
     // A mesh the skin animates about another place: hung after the root with the skin's own animation.
     using namespace host::cosmetics::stage_safety;
     auto stage=floor_stage(0,true); hang(stage); turn_child(stage,1.0f);

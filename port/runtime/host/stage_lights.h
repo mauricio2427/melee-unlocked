@@ -4,10 +4,12 @@
 // only draw: the light set is made once and followed frame by frame (Ground_801C466C, Ground_801C461C),
 // with no joint, collision or random number, so the gameplay proof leaves both fields out. The online
 // form is built on the original stage and had its lights: a skin that lights its own scenery (a custom
-// Fountain of Dreams) was drawn darker than offline.
+// Fountain of Dreams) was drawn darker than offline. The same goes for the lights of the fighters (the
+// root map_plit): on a stage at dusk they stood in the original's daylight.
 #pragma once
 #include "stage_dat_safety.h"
 #include <algorithm>
+#include <cstring>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -47,7 +49,7 @@ inline bool skin_lights(const std::vector<uint8_t>& skin, std::vector<uint8_t>* 
     return true;
   };
   std::set<uint32_t> tables;   // the skin's named objects: gameplay tables among them
-  for (const auto& root : b.roots) tables.insert(root.second);
+  for (const auto& root : b.roots) if (!fighter_lights(root.first)) tables.insert(root.second);
   const auto reach = [&](uint32_t from, std::set<uint32_t>* into) {
     std::vector<uint32_t> pending{from};
     while (!pending.empty()) {
@@ -75,7 +77,17 @@ inline bool skin_lights(const std::vector<uint8_t>& skin, std::vector<uint8_t>* 
       copy.insert(objects.begin(), objects.end());
       fields[ma + i * 52 + k] = y;
     }
-  if (fields.empty()) return false;
+  // The fighters' lights: a root of its own, which leads to the skin's below.
+  uint32_t fighters = 0, fighters_were = 0;
+  for (const auto& [name, at] : a.roots) {
+    const auto other = b.roots.find(name);
+    if (!fighter_lights(name) || other == b.roots.end() || same(at, other->second) || !usable_lights(b, other->second)) continue;
+    std::set<uint32_t> objects;
+    if (!reach(other->second, &objects)) continue;
+    copy.insert(objects.begin(), objects.end());
+    fighters = other->second; fighters_were = at;
+  }
+  if (fields.empty() && !fighters) return false;
 
   std::vector<uint8_t> data(form->begin() + 32, form->begin() + 32 + a.size);
   std::set<uint32_t> relocs(a.pointers.begin(), a.pointers.end());
@@ -123,6 +135,7 @@ inline bool skin_lights(const std::vector<uint8_t>& skin, std::vector<uint8_t>* 
   }
 
   std::set<uint32_t> unhooked;   // keep a pointer to every object that lost its own: object bounds are read from them
+  if (fighters) unhooked.insert(fighters_were);
   for (const auto& [field, rows] : {std::pair<uint32_t, const Rows&>{24u, lights}, std::pair<uint32_t, const Rows&>{32u, motions}}) {
     if (!rows.own) continue;
     uint32_t at = align();
@@ -149,10 +162,18 @@ inline bool skin_lights(const std::vector<uint8_t>& skin, std::vector<uint8_t>* 
   for (uint32_t r : relocs) { file.resize(file.size() + 4); word_at(file.size() - 4, r); }
   file.insert(file.end(), form->begin() + 32 + a.size + size_t(word(form->data() + 8)) * 4, form->end());
   word_at(0, (uint32_t)file.size()); word_at(4, (uint32_t)data.size()); word_at(8, (uint32_t)relocs.size());
+  if (fighters) {   // the root table: {object, name} each, the names after it and the externals
+    const size_t roots = 32 + data.size() + relocs.size() * 4, n = word(file.data() + 12), names = roots + (n + word(file.data() + 16)) * 8;
+    for (size_t i = 0; i < n; ++i) {
+      const size_t name = names + word(file.data() + roots + i * 8 + 4);
+      if (name < file.size() && fighter_lights(std::string((const char*)file.data() + name, strnlen((const char*)file.data() + name, file.size() - name))))
+        word_at(roots + i * 8, moved.at(fighters));
+    }
+  }
   std::string why;
   if (!matches(*form, file, &why)) return false;
   *form = std::move(file);
-  if (changed) *changed = (unsigned)fields.size();
+  if (changed) *changed = (unsigned)fields.size() + (fighters ? 1 : 0);
   return true;
 }
 } // namespace host::cosmetics::stage_safety

@@ -7219,6 +7219,8 @@ static bool stage_online_models(const std::vector<uint8_t>& clean, const std::ve
   // Grafted from the repaired copy first, then from the raw skin: some skins only pass one way.
   std::vector<uint8_t> grafted;
   bool drawn = false;
+  std::set<std::pair<uint32_t, int>> scripted;
+  const bool code_read = stage_safety::scripted_joints(stage_file, &scripted);
   const std::vector<uint8_t>* bases[] = {&restored, &skin};
   for (const std::vector<uint8_t>* base : bases) {
     if (base->empty()) continue;
@@ -7229,7 +7231,7 @@ static bool stage_online_models(const std::vector<uint8_t>& clean, const std::ve
       return stage_safety::graft_visuals(clean, *base, into, why, stage_safety::visual_only_models(stage_file),
                                          stage_safety::same_motion_models(stage_file),
                                          stage_safety::collision_joints(stage_file), place, &placed,
-                                         stage_safety::unplayed_models(stage_file));
+                                         stage_safety::unplayed_models(stage_file), code_read ? &scripted : nullptr);
     };
     // Drawn at the skin's places first; a skin that cannot be is drawn at the original's, as before.
     if (!graft(true, &out, &try_note) && !graft(false, &out, &try_note)) {
