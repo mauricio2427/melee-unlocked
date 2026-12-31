@@ -293,6 +293,20 @@ int main(int argc,char** argv) {
     auto moved_root=skin; put(moved_root,32+128+48,0x3F800000u);   // the root itself moved: not whole
     check(graft_visuals(clean,moved_root,&out,&note,{},{0}) && note.find("drawn whole")==std::string::npos,"a moved root is not taken whole");
     check(word(out.data()+32+320+48)==0x42080000u,"then the child keeps the original's place");
+    // A backdrop that faces the camera (a custom Yoshi's Story): drawn so online too, the model taken
+    // whole or joint by joint. The game stops on the values it does not know, so those are put back.
+    const auto faces=[](const std::vector<uint8_t>& s, uint32_t joint) { return word(s.data()+32+joint+4)&0xE00u; };
+    const uint32_t flags=word(clean.data()+32+96+4);
+    auto facing=clean, unknown=clean, both=clean, mended=clean;
+    put(facing,32+96+4,flags|0x200u); put(unknown,32+96+4,flags|0xA00u); put(both,32+96+4,(flags^0x8u)|0x200u);
+    check(matches(clean,facing,&reason),"facing the camera is drawing, not gameplay");
+    check(!matches(clean,unknown,&reason),"an unknown way to face is refused");
+    check(restore_gameplay(clean,both,&mended,&reason) && word(mended.data()+32+96+4)==(flags|0x200u),"what is gameplay is put back beside it");
+    check(restore_gameplay(clean,unknown,&mended,&reason) && faces(mended,96)==0,"and so is an unknown way to face");
+    auto backdrop=skin; put(backdrop,32+128+4,word(skin.data()+32+128+4)|0x200u);
+    check(graft_visuals(clean,backdrop,&out,&note,{0}) && note.find("drawn whole")!=std::string::npos,"a model that faces the camera is taken whole");
+    check(faces(out,word(out.data()+32+48))==0x200u,"and still faces it");
+    check(graft_visuals(clean,backdrop,&out,&note) && faces(out,96)==0x200u && matches(clean,out,&reason),"joint by joint too");
     auto new_motion=skin; put(new_motion,32+80+48,1);   // a model entry value that differs: not whole
     check(graft_visuals(clean,new_motion,&out,&note,{},{0}) && note.find("drawn whole")==std::string::npos,"other animations are not taken whole");
   }

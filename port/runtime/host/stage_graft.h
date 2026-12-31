@@ -29,7 +29,7 @@ inline void put(std::vector<uint8_t>& v, size_t at, uint32_t x) {
 constexpr uint32_t kBehaviourJoint = 0x20u | 0x4000u;
 // The transform part of a joint (+20..+56: rotation, scale, translation) and its non-drawing flags:
 // what pairs a skin joint with an original one when the skin removed some of their siblings.
-constexpr uint32_t kDrawFlags = 0x6u | 0x80u | 0x100u | 0x10000u | 0x1C0000u | 0x70000000u;
+constexpr uint32_t kDrawFlags = 0x6u | 0x80u | 0x100u | 0x10000u | 0x1C0000u | 0x70000000u | kFacing;
 inline float joint_float(const Archive& z, uint32_t at) {
   const uint32_t w = z.get(at);
   float f;
@@ -975,7 +975,8 @@ inline bool graft_visuals(const std::vector<uint8_t>& clean, const std::vector<u
       // branches HSD traverses. Keeping the original masks drew scenery the
       // skin deliberately excluded, producing a mixture of both stages online.
       // HIDDEN, transform flags and every behavior flag remain the original's.
-      const uint32_t draw = (b.get(jb + 4) | (folded.count(ja) ? b.get(folded.at(ja) + 4) : 0u)) & kDrawFlags;
+      const uint32_t other = folded.count(ja) ? b.get(folded.at(ja) + 4) & ~kFacing : 0u;   // one way to face, not two at once
+      const uint32_t draw = (b.get(jb + 4) | other) & kDrawFlags;
       put(data, ja + 4, (a.get(ja + 4) & ~kDrawFlags) | draw);
     }
     if (a.pointers.count(ja + 16)) unhooked.insert(a.get(ja + 16));

@@ -141,6 +141,10 @@ struct Archive {
   }
 };
 
+// How a joint's mesh faces the camera (JOBJ_BILLBOARD_FIELD): 0 it does not, 0x200, 0x400, 0x600 and 0x800
+// its four ways. The game stops on any other value as it draws.
+constexpr uint32_t kFacing = 0xE00u;
+inline bool known_facing(uint32_t flags) { return (flags & kFacing) <= 0x800u; }
 struct Compare {
   const Archive& a;
   const Archive& b;
@@ -327,9 +331,11 @@ struct Compare {
     forward[x] = y; backward[y] = x;
     if (!joints.emplace(x, y).second) return true;
     active_joints.emplace(x,y);
-    // Only drawing flags: retain particle/spline/instance and every transform flag.
+    // Only drawing flags: retain particle/spline/instance and every transform flag. kFacing turns a joint's
+    // mesh to the camera as it is drawn (HSD_JObjMakePositionMtx), and nothing else reads it.
     // HIDDEN participates in collision activation (mpLib_8005667C); retain it.
-    constexpr uint32_t visual = 0x6u | 0x80u | 0x100u | 0x10000u | 0x1C0000u | 0x70000000u;
+    const uint32_t visual = 0x6u | 0x80u | 0x100u | 0x10000u | 0x1C0000u | 0x70000000u |
+        (known_facing(b.get(y + 4)) ? kFacing : 0u);
     if ((a.get(x + 4) & ~visual) != (b.get(y + 4) & ~visual)) {
       // Online forms already restore the original's gameplay values in tables. Joint
       // flags need the same treatment: exporters may set or clear CLASSICAL_SCALE on every

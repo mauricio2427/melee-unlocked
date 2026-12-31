@@ -24,8 +24,8 @@ turned or scaled is drawn where the skin has it: the joint stays the original's 
 goes into the mesh's own points. Joints that carry collision keep the original's position, and
 animated ones the original's motion, so floors stay drawn where players stand. A mesh the skin keeps
 still is not hung on a joint the original's animation moves, and one it animates around another place
-plays the skin's own animation. What the skin hides stays hidden, its lights and fog are used, and its
-floors keep the fighters' shadows. Online
+plays the skin's own animation. What the skin hides stays hidden, what it turns to face the camera
+still faces it, its lights and fog are used, and its floors keep the fighters' shadows. Online
 disc reads for those stage slots use the clean resource. Profile changes are frozen while an online
 search or match is active, and all changes require a restart to affect the running asset snapshot.
 
