@@ -3247,9 +3247,13 @@ int main(int argc, char** argv) {
           "and the Japanese one too");
     check(!host::cosmetics::testing::inspect_bank(sound_bank(49, 516, us_stereo, 0), &bank_name, &language, &why),
           "a bank with one sound fewer is refused");
-    check(!host::cosmetics::testing::inspect_bank(sound_bank(50, 516, {30}, 0), &bank_name, &language, &why) &&
-              why.find("channel") != std::string::npos,
-          "a sound with another channel count is refused, and the message says so");
+    check(host::cosmetics::testing::inspect_bank(sound_bank(50, 516, {30}, 0), &bank_name, &language, &why) &&
+              bank_name == "fox.ssm" && language == "English" &&
+              host::cosmetics::testing::inspect_bank(sound_bank(50, 516, {2, 31}, 0), &bank_name, &language, &why),
+          "a stereo sound can be mono: the bank takes no more room than the game's");
+    check(!host::cosmetics::testing::inspect_bank(sound_bank(50, 516, {2, 30, 31}, 0), &bank_name, &language, &why) &&
+              why.find("53 channels") != std::string::npos && why.find("52") != std::string::npos,
+          "more channels than the game's are refused, and the message gives both counts");
     check(!host::cosmetics::testing::inspect_bank(sound_bank(50, 516, us_stereo, 0, 32, 0x0A), &bank_name, &language, &why) &&
               why.find("ADPCM") != std::string::npos,
           "a sound that is not ADPCM is refused");
@@ -3297,12 +3301,15 @@ int main(int argc, char** argv) {
     fs::path kitsune_path = voice_folder / L"kitsune.dat";
     write_file(kitsune_path, skeleton_dat(0x2, 5.5f, false));
     auto kitsune = host::cosmetics::import_file(kitsune_path.string());
-    const auto kitsune_bank = sound_bank(50, 516, us_stereo, 0xBB, 64);   // longer than the disc's bank
+    const auto kitsune_bank = sound_bank(50, 516, {31}, 0xBB, 64);   // longer than the disc's bank
     fs::path loose_bank = voice_folder / L"fox.ssm";
     write_file(loose_bank, kitsune_bank);
     auto loose = host::cosmetics::import_file(loose_bank.string());
-    check(kitsune.ok && !loose.ok && loose.message.find("2 skins") != std::string::npos,
-          "a bank alone is refused with advice when two skins could take it");
+    check(kitsune.ok && loose.ok && listed(loose.asset_id).kind == "fighter_voice" && listed(loose.asset_id).selected &&
+              listed(kitsune.asset_id).voice.empty(),
+          "a bank alone is the fighter's voice, not one skin's");
+    check(host::cosmetics::disable_target("fox.ssm#voice", &error) && !listed(loose.asset_id).selected,
+          "and the fighter can go back to the game's voice");
     fs::path named_bank = voice_folder / L"Fox Default.ssm";
     write_file(named_bank, kitsune_bank);
     loose = host::cosmetics::import_file(named_bank.string());
@@ -3449,10 +3456,142 @@ int main(int argc, char** argv) {
           "a zip with only a bank goes to the skin of the costume its manifest names");
     fs::path two_zip = voice_folder / L"two banks.zip";
     write_file(two_zip, stored_zip({{"a.ssm", wolf_bank}, {"b.ssm", kitsune_bank}}));
-    check(!host::cosmetics::import_file(two_zip.string()).ok, "a zip with two banks and no manifest is refused");
+    const size_t before_two = host::cosmetics::assets().size();
+    auto two = host::cosmetics::import_file(two_zip.string());
+    size_t two_selected = 0;
+    for (const auto& item : host::cosmetics::assets()) two_selected += item.kind == "fighter_voice" && item.selected;
+    check(two.ok && host::cosmetics::assets().size() == before_two + 1 && two_selected == 1 && listed(two.asset_id).selected,
+          "a zip with two voices adds both (one was there already) and selects the first");
+    fs::path two_costume_zip = voice_folder / L"two banks and a costume.zip";
+    write_file(two_costume_zip, stored_zip({{"PlFxLa.dat", costume_dat("PlyFox5KLa")}, {"a.ssm", wolf_bank}, {"b.ssm", kitsune_bank}}));
+    check(!host::cosmetics::import_file(two_costume_zip.string()).ok, "a costume with two banks and no manifest is refused");
 
     // The applied snapshot is this launch's: the voices added since wait for a restart.
     check(host::cosmetics::pending_restart(), "a voice added while the game runs waits for a restart");
+
+    // ---- a fighter's voice, for every costume ----
+    fs::path fighter_folder = folder / L"fighter-voices";
+    fs::create_directories(fighter_folder, ec);
+    const std::string fighter_ini = (fighter_folder / L"port-settings.ini").string();
+    host::cosmetics::configure(fighter_ini);
+    auto start = [&]() {   // the game starts
+      host::cosmetics::configure(fighter_ini);
+      fst = audio_fst("fox.ssm", jp_at, (uint32_t)disc_jp.size(), us_at, (uint32_t)disc_us.size(),
+                      {{"PlFxGr.dat", green_at, (uint32_t)green_retail.size()},
+                       {"PlFxNr.dat", default_at, (uint32_t)default_retail.size()}});
+      host::cosmetics::apply_to_fst(fst.data(), (uint32_t)fst.size());
+    };
+    auto serves_at = [&](uint32_t at, const std::vector<uint8_t>& bank) {
+      std::vector<uint8_t> got(bank.size());
+      return host::cosmetics::read(at, 0, got.data(), (uint32_t)got.size()) == OverrideRead::Success && got == bank;
+    };
+    auto slot_choice = [&](const char* target) {
+      for (const auto& item : host::cosmetics::assets()) if (item.target_path == target && item.selected) return item.id;
+      return std::string();
+    };
+    fs::path files_zip = fighter_folder / L"files.zip";   // as a mod site names its downloads
+    write_file(files_zip, stored_zip({{"fox.ssm", kitsune_bank}, {"screenshot_0.jpg", text_bytes("jpeg")}}));
+    auto voice = host::cosmetics::import_file(files_zip.string());
+    const auto voice_info = listed(voice.asset_id);
+    check(voice.ok && voice_info.kind == "fighter_voice" && voice_info.target_path == "fox.ssm#voice" && voice_info.selected &&
+              voice_info.character == "Fox" && voice_info.name == "Fox voice import" &&
+              voice.message.find("selected as the voice of Fox") != std::string::npos,
+          "a zip with only a bank is the fighter's voice with no skin installed, and is selected");
+    check(host::cosmetics::cli::slot_key(voice_info) == "fox.ssm#voice" &&
+              host::cosmetics::cli::known_slot(host::cosmetics::assets(), "fox.ssm#voice"),
+          "the command line names its slot the way the profile does");
+    voice = host::cosmetics::import_file(files_zip.string());
+    check(voice.ok && voice.already_present && host::cosmetics::assets().size() == 1, "importing it again adds nothing");
+    start();
+    ports[0] = {}; ports[1] = {}; ports[2] = {}; ports[3] = {};
+    check(listed(voice.asset_id).selected && host::cosmetics::voice_bank_count() == 1 && serves_at(us_at, kitsune_bank) &&
+              read_be32(fst.data() + 56) == kitsune_bank.size() && read_be32(fst.data() + 32) == disc_jp.size() &&
+              host::cosmetics::read(jp_at, 0, probe, 4) == OverrideRead::NotOverridden,
+          "after a restart the voice is served from the first read; the Japanese file is the disc's");
+    check(host::cosmetics::session_profile().active_assets == 1 && !host::cosmetics::pending_restart() &&
+              host::cosmetics::largest_fighter_growth() == 0,
+          "it counts as an applied mod, and a longer bank asks no more fighter memory of the game");
+    for (int costume = 0; costume < 4; ++costume) {
+      ports[0] = {2, costume};
+      check(host::cosmetics::plan_match_voices(ports).changed.empty() && serves_at(us_at, kitsune_bank),
+            "every costume of the fighter has the voice, with nothing to reload");
+    }
+    host::cosmetics::set_online_probe([] { return true; });
+    host::cosmetics::freeze_for_online_session();
+    check(host::cosmetics::plan_match_voices(ports).changed.empty() && serves_at(us_at, kitsune_bank) &&
+              listed(voice.asset_id).online_allowed && !listed(voice.asset_id).online_message.empty(),
+          "online the voice stays on");
+    host::cosmetics::thaw_after_online_session();
+    host::cosmetics::set_online_probe(nullptr);
+
+    // A skin with a voice of its own keeps it; the other costumes have the fighter's.
+    auto wolf_again = host::cosmetics::import_file(wolf_zip.string());
+    check(wolf_again.ok && host::cosmetics::pending_restart(), "a skin with a voice is added");
+    start();
+    ports[0] = {2, 3};
+    plan = host::cosmetics::plan_match_voices(ports);
+    check(plan.changed.size() == 1 && serves_at(us_at, wolf_bank), "the skin's own voice comes before the fighter's");
+    ports[0] = {2, 0};
+    plan = host::cosmetics::plan_match_voices(ports);
+    check(plan.changed.size() == 1 && serves_at(us_at, kitsune_bank), "another costume has the fighter's voice again");
+    ports[0] = {2, 0}; ports[1] = {2, 3};
+    plan = host::cosmetics::plan_match_voices(ports);
+    check(serves_at(us_at, kitsune_bank) && noted(plan, "port 2's Wolf is not used"), "two Foxes: the lowest port decides");
+    ports[1] = {};
+
+    // The Japanese bank is a slot of its own, and a file that names a costume without a skin is the fighter's.
+    fs::path jp_bank = fighter_folder / L"Fox Orange.ssm";
+    const auto jp_voice_bank = sound_bank(54, 519, jp_stereo, 0xDD);
+    write_file(jp_bank, jp_voice_bank);
+    auto jp_voice = host::cosmetics::import_file(jp_bank.string());
+    check(jp_voice.ok && listed(jp_voice.asset_id).target_path == "fox.ssm#voice-jp" &&
+              slot_choice("fox.ssm#voice") == voice.asset_id && slot_choice("fox.ssm#voice-jp") == jp_voice.asset_id,
+          "the Japanese voice is chosen apart from the English one");
+    start();
+    check(host::cosmetics::voice_bank_count() == 2 && serves_at(us_at, kitsune_bank) && serves_at(jp_at, jp_voice_bank),
+          "each language's file serves its own voice");
+
+    // Turning it off, and everything off.
+    check(host::cosmetics::disable_target("fox.ssm#voice", &error) && host::cosmetics::disable_target("fox.ssm#voice-jp", &error) &&
+              host::cosmetics::disable_target("PlFxGr.dat", &error) && host::cosmetics::pending_restart(),
+          "the voices are turned off and wait for a restart");
+    start();
+    ports[0] = {2, 0};
+    host::cosmetics::plan_match_voices(ports);
+    check(host::cosmetics::read(jp_at, 0, probe, 4) == OverrideRead::NotOverridden && serves_at(us_at, disc_us),
+          "with Vanilla chosen the disc's sounds are served");
+    check(host::cosmetics::select_variant("fox.ssm#voice", voice.asset_id, &error) &&
+              !host::cosmetics::select_variant("fox.ssm#voice-jp", voice.asset_id, &error),
+          "a voice is chosen again, but only in its own slot");
+
+    // Banks that do not fit are refused and change nothing.
+    const size_t installed_before = host::cosmetics::assets().size();
+    auto refuses = [&](const wchar_t* name, const std::vector<uint8_t>& bytes, const char* text) {
+      write_file(fighter_folder / name, bytes);
+      const auto made = host::cosmetics::import_file((fighter_folder / name).string());
+      return !made.ok && made.message.find(text) != std::string::npos && host::cosmetics::assets().size() == installed_before &&
+             slot_choice("fox.ssm#voice") == voice.asset_id;
+    };
+    check(refuses(L"short.ssm", sound_bank(49, 516, us_stereo, 1), "Sound bank refused"), "a bank with a sound missing is refused");
+    check(refuses(L"big.ssm", sound_bank(50, 516, us_stereo, 1, 12000), "room"), "a bank too large for the game is refused");
+    check(refuses(L"junk.ssm", text_bytes("this is not a sound bank"), "Sound bank refused"), "a file that is no bank is refused");
+    check(refuses(L"junk.zip", stored_zip({{"fox.ssm", text_bytes("nor is this")}}), "Sound bank refused"), "nor inside a zip");
+
+    // A pack of voices: each fighter gets its own, and a bad one does not keep the good ones out.
+    write_file(fighter_folder / L"pack.zip", stored_zip({{"falco.ssm", sound_bank(53, 463, {2, 33, 34}, 0xE1)},
+                                                          {"fox.ssm", wolf_bank}, {"bad.ssm", text_bytes("no bank")}}));
+    auto pack = host::cosmetics::import_file((fighter_folder / L"pack.zip").string());
+    check(pack.ok && pack.message.find("Left out") != std::string::npos && !slot_choice("falco.ssm#voice").empty() &&
+              slot_choice("fox.ssm#voice") != voice.asset_id && host::cosmetics::assets().size() == installed_before + 2,
+          "a zip of several fighters' voices adds each one and says which was left out");
+
+    // A stored bank that changed on disk is not served.
+    const std::string fox_now = slot_choice("fox.ssm#voice");
+    write_file(fighter_folder / L"CosmeticMods" / L"assets" / fs::u8path(fox_now) / L"fox.ssm", kitsune_bank);
+    start();
+    ports[0] = {2, 0};
+    host::cosmetics::plan_match_voices(ports);
+    check(serves_at(us_at, disc_us), "a stored bank that no longer matches the catalog leaves the game's sounds");
     g_disc_table.clear(); g_disc_bytes.clear();
   }
 

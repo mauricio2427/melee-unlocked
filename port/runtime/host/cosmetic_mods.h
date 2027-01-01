@@ -18,7 +18,7 @@ constexpr uint32_t kMaxArchiveEntries = 4096;
 struct AssetInfo {
   std::string id;
   std::string name;
-  std::string kind;              // character_costume, fighter_sound, stage_visual, effect_visual, or pause_screen
+  std::string kind;              // character_costume, fighter_sound, fighter_voice, stage_visual, effect_visual, or pause_screen
   std::string target_path;       // logical GALE01 FST path, e.g. PlFxGr.dat
   std::string character;
   std::string costume;
@@ -172,7 +172,8 @@ struct VoicePlan {
 };
 // Decides every fighter bank for the match about to load and swaps the served banks as a whole.
 // Per bank: the lowest port that plays the bank's fighter decides. Its skin (the saved selection of
-// its costume slot) brings its bank, or the game's own sounds when it has none; a higher port that
+// its costume slot) brings its bank, else the fighter's chosen voice plays (kind fighter_voice, for every
+// costume), or the game's own sounds when nothing is chosen; a higher port that
 // would have chosen otherwise is named in `notes`. A bank no port uses keeps what it serves. Changes
 // no selection and no file table entry; safe while the profile is frozen for an online session.
 VoicePlan plan_match_voices(const MatchFighter ports[4]);

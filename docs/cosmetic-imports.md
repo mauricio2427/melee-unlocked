@@ -1,7 +1,7 @@
 # Native cosmetic imports — v0.7
 
 The v0.7 Customize page imports costume DAT/ZIP files, standalone stage DAT/ZIP files, effect
-DAT/ZIP files, and Nucleus vault ZIPs. It shows supplied CSP or stage screenshot PNGs, marks the active selection,
+DAT/ZIP files, fighter voices (`.ssm`, see [voice-mods.md](voice-mods.md)), and Nucleus vault ZIPs. It shows supplied CSP or stage screenshot PNGs, marks the active selection,
 and stages changes for the next launch. Tom Nook and Patched Plains Dream Land are local test
 fixtures; no mod or ISO is bundled with the build.
 

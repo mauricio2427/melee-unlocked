@@ -167,6 +167,10 @@ struct RuntimeAsset {
 // An effect file imported on its own or in a ZIP (a Nucleus download), not from a Nucleus vault.
 constexpr const char* kStandaloneEffect = "standalone_effect";
 constexpr const char* kVoiceKind = "voice_bank";
+// A fighter's voice on its own, for every costume of the fighter (docs/voice-mods.md). Its target is the
+// disc's bank file and a suffix, one slot per language.
+constexpr const char* kFighterVoiceKind = "fighter_voice";
+constexpr const char* kVoiceSuffix[2] = {"#voice", "#voice-jp"};   // as BankIdentity: English, Japanese
 // A standard stage file served padded to the length its random skins share (publish_locked). Not a
 // skin: no id, nothing counted, the same stage online and offline.
 constexpr const char* kStageLengthKind = "stage_length";
@@ -183,8 +187,9 @@ struct VoiceFile {
   uint32_t start = 0, disc_size = 0, length = 0;
   std::string bank, path;   // "fox.ssm", and the disc path for the log
   int bank_index = -1;      // the game's bank number
-  std::string chosen;       // the skin serving it now, "" the disc's own bank
-  std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>> candidates;   // skin id -> served bytes
+  std::string chosen;       // the skin or fighter's voice serving it now, "" the disc's own bank
+  std::string fighter;      // the fighter's own voice, for the costumes whose skin brings none; "" the disc's bank
+  std::map<std::string, std::shared_ptr<const std::vector<uint8_t>>> candidates;   // asset id -> served bytes
 };
 
 struct RuntimeState {
@@ -1208,42 +1213,52 @@ std::vector<uint8_t> identity_channels(const BankIdentity& identity) {
   return channels;
 }
 
-// The first sound whose channel count differs, or -1 when the two tables have the same shape.
-int first_channel_difference(const std::vector<uint8_t>& game, const std::vector<uint8_t>& candidate) {
-  if (game.size() != candidate.size()) return 0;
-  for (size_t i = 0; i < game.size(); ++i) if (game[i] != candidate[i]) return (int)i;
-  return -1;
+uint32_t channel_total(const std::vector<uint8_t>& channels) {
+  uint32_t total = 0;
+  for (const uint8_t count : channels) total += count;
+  return total;
+}
+
+// Whether a bank's sounds take no more than the game's: the loader makes room for each channel it finds in
+// the bank's own table, and plays a sound with the channels that table gives it (synth.c). A stereo sound
+// remade in mono is fine; a table with more channels than the game's would ask its audio heap for more.
+bool channels_fit(const std::vector<uint8_t>& game, const std::vector<uint8_t>& candidate) {
+  return game.size() == candidate.size() && channel_total(candidate) <= channel_total(game);
 }
 
 // The room the loader takes for a bank's samples: a whole number of 32 byte blocks.
 uint32_t bank_sample_room(const BankLayout& layout) { return (layout.data_size + 31) & ~31u; }
 
 // Which of the game's fighter banks a parsed bank is, and which language's (0 English, 1 Japanese),
-// from its own header: the same number of sounds, the same first id, the same channels per sound,
-// and samples that fit the room the game keeps for the bank. `name_hint` (a file name) only makes
+// from its own header: the same number of sounds, the same first id, no more channels than the
+// game's, and samples that fit the room the game keeps for the bank. `name_hint` (a file name) only makes
 // the refusal say more. Null with the reason otherwise.
 const VoiceBank* match_bank(const BankLayout& layout, const std::string& name_hint, int* language, std::string* error) {
-  const VoiceBank* near_bank = nullptr; int near_language = 0, near_sound = 0;
-  for (const auto& bank : voice_banks)
-    for (int which = 0; which < 2; ++which) {
-      const BankIdentity& identity = bank.language[which];
-      if (identity.count != layout.count || identity.base != layout.base) continue;
-      const int differs = first_channel_difference(identity_channels(identity), layout.channels);
-      if (differs >= 0) { if (!near_bank) { near_bank = &bank; near_language = which; near_sound = differs; } continue; }
-      if (bank_sample_room(layout) > bank.budget) {
-        *error = std::string(bank.file) + " holds " + std::to_string(bank_sample_room(layout) / 1024) +
-                 " KB of samples; the game keeps room for " + std::to_string(bank.budget / 1024) +
-                 " KB for this bank. Shorten or resample the longest sounds.";
-        return nullptr;
+  const VoiceBank* near_bank = nullptr; uint32_t near_total = 0;
+  // The bank with the very same channels first: some fighters' two languages are numbered alike.
+  for (const bool exact : {true, false})
+    for (const auto& bank : voice_banks)
+      for (int which = 0; which < 2; ++which) {
+        const BankIdentity& identity = bank.language[which];
+        if (identity.count != layout.count || identity.base != layout.base) continue;
+        const std::vector<uint8_t> channels = identity_channels(identity);
+        if (exact ? channels != layout.channels : !channels_fit(channels, layout.channels)) {
+          near_bank = &bank; near_total = std::max(near_total, channel_total(channels));
+          continue;
+        }
+        if (bank_sample_room(layout) > bank.budget) {
+          *error = std::string(bank.file) + " holds " + std::to_string(bank_sample_room(layout) / 1024) +
+                   " KB of samples; the game keeps room for " + std::to_string(bank.budget / 1024) +
+                   " KB for this bank. Shorten or resample the longest sounds.";
+          return nullptr;
+        }
+        *language = which;
+        return &bank;
       }
-      *language = which;
-      return &bank;
-    }
   if (near_bank) {
-    const uint32_t have = (size_t)near_sound < layout.channels.size() ? layout.channels[(size_t)near_sound] : 0;
-    *error = std::string(near_bank->file) + ": sound " + std::to_string(near_sound) + " has " + std::to_string(have) +
-             (have == 1 ? " channel" : " channels") + "; the game's (" + kBankLanguages[near_language] + ") has " +
-             std::to_string(have == 1 ? 2 : 1) + ". A voice bank keeps the channel count of every sound.";
+    *error = std::string(near_bank->file) + " here has " + std::to_string(channel_total(layout.channels)) +
+             " channels in its sounds; the game's has " + std::to_string(near_total) +
+             ", and keeps no room for more. Make some of its stereo sounds mono.";
     return nullptr;
   }
   const size_t slash = name_hint.find_last_of("/\\");
@@ -3165,60 +3180,119 @@ ImportResult attach_voice_locked(const std::string& asset_id, const std::vector<
   return result;
 }
 
-// The installed skin a bank that came without a costume file belongs to: the selected skin of the
-// costume `slot_hint` names, or with no hint the only selected skin among the bank's fighters, or
-// the only installed one. Null with advice when that does not single one out.
+// The installed skin of the costume `slot_hint` names that a bank goes to: the selected one, or the only
+// one. Null with advice when that does not single one out.
 const AssetRecord* voice_target_locked(const VoiceBank& bank, const std::string& slot_hint, std::string* error) {
-  const auto selected_skin = [&](const std::string& slot) -> const AssetRecord* {
-    const auto pick = g_profile.selections.find(slot);
-    if (pick == g_profile.selections.end() || pick->second == kVanillaSelection) return nullptr;
-    for (const auto& item : g_assets)
-      if (item.info.id == pick->second && item.info.kind == "character_costume" && selection_key(item) == slot) return &item;
-    return nullptr;
-  };
-  std::vector<const AssetRecord*> selected, installed;
   SlotName hinted;
-  const bool has_hint = !slot_hint.empty() && find_slot(slot_hint, &hinted);
-  if (has_hint && family_bank(*hinted.family) != &bank) {
+  if (!find_slot(slot_hint, &hinted) || family_bank(*hinted.family) != &bank) {
     *error = std::string(bank.file) + " is the sound bank of " + bank_fighters(bank) + ", not of " +
-             hinted.family->display_name + ".";
+             (find_slot(slot_hint, &hinted) ? std::string(hinted.family->display_name) : std::string("that costume's fighter")) + ".";
     return nullptr;
   }
+  std::vector<const AssetRecord*> installed;
+  const auto pick = g_profile.selections.find(slot_file(hinted));
   for (const auto& item : g_assets) {
-    SlotName slot;
-    if (item.info.kind != "character_costume" || !find_slot(item.info.target_path, &slot) ||
-        family_bank(*slot.family) != &bank) continue;
-    if (has_hint && lower(item.info.target_path) != lower(slot_file(hinted))) continue;
+    if (item.info.kind != "character_costume" || lower(item.info.target_path) != lower(slot_file(hinted))) continue;
+    if (pick != g_profile.selections.end() && pick->second == item.info.id) return &item;
     installed.push_back(&item);
-    if (selected_skin(item.info.target_path) == &item) selected.push_back(&item);
   }
-  if (selected.size() == 1) return selected[0];
-  if (selected.empty() && installed.size() == 1) return installed[0];
-  const std::string who = has_hint ? std::string(hinted.family->display_name) + ", " + hinted.color->label : bank_fighters(bank);
+  if (installed.size() == 1) return installed[0];
+  const std::string who = std::string(hinted.family->display_name) + ", " + hinted.color->label;
   *error = installed.empty() ?
-      std::string(bank.file) + " is a voice for " + who + ", and no skin is installed for it. A voice belongs to a skin: "
-          "put the costume file in the same zip, or import the skin first." :
+      std::string(bank.file) + " is a voice for " + who + ", and no skin is installed for it. Put the costume file in the same "
+          "zip, import the skin first, or import the .ssm without a costume in its name to give it to every costume." :
       std::string(bank.file) + " is a voice for " + who + ", and " + std::to_string(installed.size()) +
-          " skins could take it. Name the file after the costume (for example \"Fox Green.ssm\"), or select the one skin it belongs to first.";
+          " skins could take it. Select the one it belongs to first.";
   return nullptr;
 }
 
-// A bank that came without a costume file. `slot_hint` is a costume slot ("PlFxGr.dat") when the
-// manifest named one; otherwise the first of `names` (file names) that names a costume is the hint.
-ImportResult attach_loose_voice_locked(const std::vector<uint8_t>& ssm, const std::string& source_name,
-                                       std::string slot_hint, const std::vector<std::string>& names) {
+// A sound bank as the voice of its fighter, whatever the costume: added to the catalog, and selected when
+// `select` (importing one is asking for it).
+ImportResult install_fighter_voice_locked(const fs::path& source, const std::vector<uint8_t>& ssm, const std::string& member,
+                                          const std::string& mod_name, const VaultCompanionPlan& preview, bool select) {
+  ImportResult result;
+  std::string error;
+  if (!mutable_profile_locked(&error)) { result.message = error; return result; }
+  if (ssm.empty() || ssm.size() > kMaxAssetBytes) { result.message = "The sound bank is empty or larger than the 64 MB safety limit."; return result; }
+  VoiceCheck check;
+  if (!check_voice(ssm, member.empty() ? path_filename_utf8(source) : member, {}, &check, &error)) {
+    result.message = "Sound bank refused: " + error; return result;
+  }
+  const std::string digest = sha256(ssm), id = "fighter-voice-" + digest;
+  if (digest.empty()) { result.message = "The sound bank could not be hashed."; return result; }
+  const std::string who = bank_fighters(*check.bank), target = std::string(check.bank->file) + kVoiceSuffix[check.language];
+  const auto existing = std::find_if(g_assets.begin(), g_assets.end(), [&](const AssetRecord& item) { return item.info.id == id; });
+  const bool is_new = existing == g_assets.end();
+  AssetRecord asset;
+  if (!is_new) asset = *existing;
+  else {
+    // "koopa.ssm" or a download's "files.zip" names nothing the player would recognise.
+    std::string name = !mod_name.empty() ? mod_name : path_filename_utf8(source.stem());
+    if (lower(name) == "files" || lower(name) == "download" || bank_by_file(name + ".ssm")) name = who + " voice import";
+    const std::string plain = name;
+    const auto taken = [&](const std::string& wanted) {
+      return std::any_of(g_assets.begin(), g_assets.end(), [&](const AssetRecord& item) {
+        return item.info.target_path == target && item.info.name == wanted;
+      });
+    };
+    for (int number = 2; taken(name); ++number) name = plain + " " + std::to_string(number);
+    asset.info.id = id; asset.info.name = name; asset.info.kind = kFighterVoiceKind;
+    asset.info.target_path = target; asset.info.character = who;
+    asset.info.costume = check.language ? "Voice (Japanese)" : "Voice";
+    asset.info.sha256 = digest; asset.info.available = true;
+    asset.stored_path = (fs::path(L"assets") / fs::u8path(id) / fs::u8path(check.bank->file)).generic_u8string();
+    asset.source_kind = kFighterVoiceKind; asset.source_name = path_filename_utf8(source);
+    asset.source_member = member; asset.source_id = id;
+    if (!preview.bytes.empty()) {
+      AssetRecord::Companion picture;
+      picture.kind = "preview";
+      picture.stored_path = (fs::path(L"assets") / fs::u8path(id) / L"companions" / L"preview.png").generic_u8string();
+      picture.sha256 = sha256(preview.bytes);
+      picture.source_member = preview.source_member;
+      if (!write_atomic(g_root / fs::u8path(picture.stored_path), preview.bytes.data(), preview.bytes.size(), &error)) {
+        result.message = error; return result;
+      }
+      asset.companions.push_back(std::move(picture));
+    }
+  }
+  if (!write_atomic(g_root / fs::u8path(asset.stored_path), ssm.data(), ssm.size(), &error)) { result.message = error; return result; }
+  const std::vector<AssetRecord> previous = g_assets;
+  const Profile previous_profile = g_profile;
+  if (is_new) g_assets.push_back(asset); else { existing->info.available = true; existing->info.availability_message.clear(); }
+  if (select) { g_profile.enabled = true; g_profile.selections[target] = id; }
+  ++g_profile.generation;
+  if (!save_state_locked(&error)) { g_assets = previous; g_profile = previous_profile; result.message = error; return result; }
+  g_message = asset.info.name + (select ? " added and selected as the voice of " : " added as a voice of ") + who + " (" +
+              std::to_string(check.layout.count) + " sounds, " + kBankLanguages[check.language] + ")." +
+              (check.language ? " It is heard while the game's language is Japanese." : "") +
+              " A skin with its own voice keeps it.";
+  result.ok = true; result.already_present = !is_new; result.asset_id = id; result.message = g_message;
+  return result;
+}
+
+// A bank that came without a costume file: the voice of the skin whose costume the manifest or a file name
+// says ("Fox Green.ssm"), else the voice of its fighter. `slot_hint` is the manifest's costume slot.
+ImportResult attach_loose_voice_locked(const fs::path& source, const std::vector<uint8_t>& ssm, const std::string& member,
+                                       std::string slot_hint, const std::string& mod_name,
+                                       const VaultCompanionPlan& preview, bool select = true) {
+  const std::string file = member.empty() ? path_filename_utf8(source) : member;
+  for (const std::string& name : {file, path_filename_utf8(source)}) {
+    std::string slot, kind;
+    if (!slot_hint.empty() || !portrait_slot_from_name_impl(name, &slot, &kind)) continue;
+    // A name is only a hint: with no skin of that costume the voice is still the fighter's.
+    if (std::any_of(g_assets.begin(), g_assets.end(), [&](const AssetRecord& item) {
+          return item.info.kind == "character_costume" && lower(item.info.target_path) == lower(slot);
+        })) slot_hint = slot;
+  }
+  if (slot_hint.empty()) return install_fighter_voice_locked(source, ssm, member, mod_name, preview, select);
   ImportResult result;
   std::string error;
   if (!mutable_profile_locked(&error)) { result.message = error; return result; }
   VoiceCheck check;
-  if (!check_voice(ssm, source_name, {}, &check, &error)) { result.message = "Sound bank refused: " + error; return result; }
-  for (size_t i = 0; slot_hint.empty() && i < names.size(); ++i) {
-    std::string slot, kind;
-    if (portrait_slot_from_name_impl(names[i], &slot, &kind)) slot_hint = slot;
-  }
+  if (!check_voice(ssm, file, {}, &check, &error)) { result.message = "Sound bank refused: " + error; return result; }
   const AssetRecord* target = voice_target_locked(*check.bank, slot_hint, &error);
   if (!target) { result.message = error; return result; }
-  return attach_voice_locked(target->info.id, ssm, source_name);
+  return attach_voice_locked(target->info.id, ssm, file);
 }
 
 // The optional manifest of a mod zip (mod.json): the mod's name, the costume it is for when the zip
@@ -3250,10 +3324,13 @@ bool parse_mod_manifest(const std::vector<uint8_t>& bytes, ModManifest* out, std
   return true;
 }
 
+struct VoiceFileIn { std::string member; std::vector<uint8_t> bytes; };
 // The manifest and the voice bank of a mod zip, when it has them. The bank is the one the manifest
-// names, or the only .ssm in the zip.
+// names, or the only .ssm in the zip. With several and no name they all go to `several` instead: a pack of
+// fighters' voices, which a costume cannot bring.
 bool read_mod_extras(const fs::path& path, const std::vector<ZipEntry>& entries, ModManifest* manifest,
-                     std::vector<uint8_t>* voice, std::string* voice_member, std::string* error) {
+                     std::vector<uint8_t>* voice, std::string* voice_member, std::vector<VoiceFileIn>* several,
+                     std::string* error) {
   const auto base_name = [](const std::string& name) {
     const size_t slash = name.find_last_of('/');
     return lower(slash == std::string::npos ? name : name.substr(slash + 1));
@@ -3280,7 +3357,16 @@ bool read_mod_extras(const fs::path& path, const std::vector<ZipEntry>& entries,
       if (lower(bank->name) == lower(manifest->voice) || base_name(bank->name) == base_name(manifest->voice)) { chosen = bank; break; }
     if (!chosen) { *error = "mod.json names a voice bank the zip does not have: " + manifest->voice; return false; }
   } else if (banks.size() == 1) chosen = banks[0];
-  else { *error = "The zip has " + std::to_string(banks.size()) + " sound banks. A mod has one voice: keep one, or name it in mod.json (\"voice\")."; return false; }
+  else {
+    for (const ZipEntry* bank : banks) {
+      VoiceFileIn file;
+      file.member = bank->name;
+      if (bank->uncompressed > kMaxAssetBytes) { *error = bank->name + " exceeds the 64 MB safety limit."; return false; }
+      if (!extract_zip_member(path, *bank, &file.bytes, error)) return false;
+      several->push_back(std::move(file));
+    }
+    return true;
+  }
   if (chosen->uncompressed > kMaxAssetBytes) { *error = "The sound bank in the zip exceeds the 64 MB safety limit."; return false; }
   if (!extract_zip_member(path, *chosen, voice, error)) return false;
   *voice_member = chosen->name;
@@ -3710,6 +3796,12 @@ std::vector<uint8_t> load_runtime_asset_locked(const AssetRecord& asset, std::st
       return {};
     }
     bytes = std::move(safe);
+  } else if (asset.info.kind == kFighterVoiceKind) {
+    VoiceCheck check;
+    if (!check_voice(bytes, asset.source_member.empty() ? asset.source_name : asset.source_member, {}, &check, error)) { *error = asset.info.name + ": " + *error; return {}; }
+    if (asset.info.target_path != std::string(check.bank->file) + kVoiceSuffix[check.language]) {
+      *error = asset.info.name + ": the stored sound bank is another fighter's."; return {};
+    }
   } else if (asset.info.kind == "pause_screen") {
     if (asset.info.target_path != "GmPause.usd" || !pause_screen_valid(bytes, error)) return {};
   } else if (asset.info.kind == "stage_visual" || asset.info.kind == "effect_visual") {
@@ -3745,7 +3837,7 @@ bool refresh_assets_locked(bool prune_invalid_selections, std::string* error) {
     }
     asset.info.availability_message = asset.info.available ?
         (asset.info.kind == "character_costume" || asset.info.kind == kPortraitKind || asset.info.kind == "fighter_sound" ||
-         asset.info.kind == "pause_screen" ? std::string() :
+         asset.info.kind == kFighterVoiceKind || asset.info.kind == "pause_screen" ? std::string() :
          asset.info.kind == "stage_visual" ?
              "Stage replacement is offline unless exact-ISO validation proves texture-only changes." :
              "Exact clean-ISO effect validation and safe materialization are required when selected and repeated at every launch.") :
@@ -5022,10 +5114,10 @@ ImportResult import_file(const std::string& path_text) {
   std::vector<EffectFile> costume_effects;
   VaultCompanionPlan effect_preview;
   if (extension == ".ssm") {
-    // A sound bank on its own: it becomes the voice of an installed skin of its fighter.
+    // A sound bank on its own: the voice of its fighter, or of the skin its name says.
     if (!read_bounded(path, kMaxAssetBytes, &bytes, &error)) return {false, false, {}, error};
     std::lock_guard<std::mutex> lock(g_mutex);
-    ImportResult result = attach_loose_voice_locked(bytes, path_filename_utf8(path), {}, {path_filename_utf8(path)});
+    ImportResult result = attach_loose_voice_locked(path, bytes, {}, {}, {}, {});
     if (result.ok && std::atomic_load(&g_runtime)->initialized) result.message += " Restart to apply it.";
     g_message = result.message;
     return result;
@@ -5132,7 +5224,8 @@ ImportResult import_file(const std::string& path_text) {
       g_message = result.message;
       return result;
     }
-    if (!read_mod_extras(path, entries, &manifest, &voice, &voice_member, &error)) return {false, false, {}, error};
+    std::vector<VoiceFileIn> several_voices;
+    if (!read_mod_extras(path, entries, &manifest, &voice, &voice_member, &several_voices, &error)) return {false, false, {}, error};
     std::vector<std::pair<ZipEntry, testing::DatInspection>> recognized;
     std::vector<std::vector<uint8_t>> recognized_bytes;
     std::vector<VaultResourcePlan> stage_resources;
@@ -5160,6 +5253,33 @@ ImportResult import_file(const std::string& path_text) {
         }
       }
     }
+    // The zip's sound banks when no costume takes them: each is the voice of its own fighter. The first bank
+    // of a fighter and language is the one selected.
+    const auto add_voices_locked = [&]() {
+      if (!voice.empty()) several_voices.insert(several_voices.begin(), {voice_member, voice});
+      ImportResult all;
+      std::string refused;
+      std::map<std::string, bool> selected;
+      for (const auto& file : several_voices) {
+        VoiceCheck check;
+        std::string ignored;
+        const bool known = check_voice(file.bytes, file.member, {}, &check, &ignored);
+        const std::string slot = known ? std::string(check.bank->file) + kVoiceSuffix[check.language] : std::string();
+        // One name for the whole zip says nothing about each of its voices.
+        const std::string name = several_voices.size() == 1 || !known ? manifest.name :
+            manifest.name.empty() ? path_filename_utf8(fs::u8path(file.member).stem()) : manifest.name + ", " + bank_fighters(*check.bank);
+        ImportResult one = attach_loose_voice_locked(path, file.bytes, file.member, manifest.slot, name,
+                                                     zip_preview(path, entries), !selected[slot]);
+        if (!one.ok) { refused += (refused.empty() ? "" : " ") + one.message; continue; }
+        selected[slot] = true;
+        all.message += (all.message.empty() ? "" : " ") + one.message;
+        all.already_present = all.ok ? all.already_present && one.already_present : one.already_present;
+        all.ok = true;
+        if (all.asset_id.empty()) all.asset_id = one.asset_id;
+      }
+      if (!refused.empty()) all.message += (all.ok ? " Left out: " : "") + refused;
+      return all;
+    };
     // A skin or a stage can bring its effects along: they go in after it, and its message stays the first.
     const auto add_effects_locked = [&](ImportResult* result) {
       if (effect_files.empty() || !result->ok) return;
@@ -5170,7 +5290,7 @@ ImportResult import_file(const std::string& path_text) {
     if (!effect_files.empty() && stage_resources.empty() && recognized.empty()) {
       std::lock_guard<std::mutex> lock(g_mutex);
       ImportResult result = install_effects_locked(path, std::move(effect_files), manifest.name, zip_preview(path, entries));
-      if (result.ok && !voice.empty()) result.message += " Its voice bank was left out: a voice belongs to a skin, so import the .ssm on its own.";
+      if (result.ok && (!voice.empty() || !several_voices.empty())) result.message += " " + add_voices_locked().message;
       if (result.ok && std::atomic_load(&g_runtime)->initialized) result.message += " Restart to apply it.";
       g_message = result.message;
       return result;
@@ -5186,17 +5306,15 @@ ImportResult import_file(const std::string& path_text) {
       std::lock_guard<std::mutex> lock(g_mutex);
       ImportResult result = install_vault_locked(path, std::move(plan), "standalone_stage");
       add_effects_locked(&result);
+      if (result.ok && (!voice.empty() || !several_voices.empty())) result.message += " " + add_voices_locked().message;
       if (result.ok && std::atomic_load(&g_runtime)->initialized)
         result.message += " Restart to apply the staged profile safely.";
       g_message = result.message;
       return result;
     }
-    if (recognized.empty() && candidates == 0 && !voice.empty()) {
-      // A voice with no costume file: for the costume the manifest, the bank's name or the zip's
-      // name says, else for the one skin of that fighter it can only be meant for.
+    if (recognized.empty() && candidates == 0 && (!voice.empty() || !several_voices.empty())) {
       std::lock_guard<std::mutex> lock(g_mutex);
-      ImportResult result = attach_loose_voice_locked(voice, voice_member, manifest.slot,
-                                                      {voice_member, path_filename_utf8(path)});
+      ImportResult result = add_voices_locked();
       if (result.ok && std::atomic_load(&g_runtime)->initialized) result.message += " Restart to apply it.";
       g_message = result.message;
       return result;
@@ -5242,6 +5360,9 @@ ImportResult import_file(const std::string& path_text) {
           recognized.erase(recognized.begin() + (std::ptrdiff_t)k);
           recognized_bytes.erase(recognized_bytes.begin() + (std::ptrdiff_t)k);
         }
+    if (!several_voices.empty() && !recognized.empty())
+      return {false, false, {}, "The zip has " + std::to_string(several_voices.size()) + " sound banks. A costume has one voice: "
+                                "keep one, or name it in mod.json (\"voice\")."};
     // The bank is checked before anything is written: a mod goes in whole or not at all.
     if (!voice.empty())
       for (const auto& costume : recognized) {
@@ -5657,6 +5778,7 @@ std::vector<AssetInfo> assets() {
         if (companion.kind == "csp" || companion.kind == "preview") break;
       }
     }
+    if (info.kind == kFighterVoiceKind) { info.online_allowed = true; info.online_message = "sounds only"; }
     if (info.kind == "effect_visual") {
       info.scope = effect_scope(record);
       info.costume = effect_label(info.scope);
@@ -5893,20 +6015,36 @@ std::vector<CompanionOverride> active_companions() {
 // changed it, so publishing them leaves nothing waiting for a restart.
 static bool g_live_in_step = false, g_live_unpublished = false;
 
-// Voice banks, at startup only (docs/voice-mods.md). Every disc bank file that an installed skin has
-// a fitting bank for becomes a served file: it starts as the disc's own bank, and plan_match_voices
-// switches it between the disc's and the skins' at each match load. Every installed skin counts,
-// selected or not, so a skin picked later on the character select screen brings its voice. The
+// Voice banks, at startup only (docs/voice-mods.md). Every disc bank file that an installed skin or the
+// fighter's chosen voice has a fitting bank for becomes a served file: it starts as the fighter's voice, or
+// else the disc's own bank, and plan_match_voices switches it between that and the skins' at each match
+// load. Every installed skin counts, selected or not, so a skin picked later on the character select
+// screen brings its voice; of the fighter's voices only the selected one does. The
 // file table gets one length per bank file for the whole session, the longest of the disc's and
 // the candidates', and everything served is padded to it: the entry never changes again, and a
 // read that started on one bank and ends on another never runs past the file.
 static void publish_voices_locked(uint8_t* fst, const std::vector<FstFile>& files, RuntimeState* next) {
   struct Loaded {
     const AssetRecord* asset = nullptr; const VoiceBank* bank = nullptr;
-    std::vector<uint8_t> bytes; BankLayout layout; bool used = false;
+    std::vector<uint8_t> bytes; BankLayout layout; bool used = false, fighter = false;
   };
   std::vector<Loaded> voices;
   for (const auto& asset : g_assets) {
+    if (asset.info.kind == kFighterVoiceKind) {
+      const auto pick = g_profile.selections.find(asset.info.target_path);
+      if (pick == g_profile.selections.end() || pick->second != asset.info.id) continue;
+      Loaded item;
+      std::string error;
+      item.asset = &asset; item.fighter = true;
+      item.bank = bank_by_file(asset.info.target_path.substr(0, asset.info.target_path.find('#')));
+      item.bytes = load_runtime_asset_locked(asset, &error);
+      if (!item.bank || item.bytes.empty() || !parse_bank(item.bytes, &item.layout, &error)) {
+        host::log("cosmetics: %s; the game's own sounds are used", error.c_str());
+        continue;
+      }
+      voices.push_back(std::move(item));
+      continue;
+    }
     if (asset.info.kind != "character_costume" || !asset.info.available || asset.voice.stored_path.empty()) continue;
     Loaded item;
     item.asset = &asset; item.bank = bank_by_file(asset.voice.bank);
@@ -5942,10 +6080,10 @@ static void publish_voices_locked(uint8_t* fst, const std::vector<FstFile>& file
     served.bank = bank->file; served.path = file.path; served.bank_index = bank->index;
     std::vector<Loaded*> fitting;
     for (auto& voice : voices) {
-      // The same sounds as this disc file: count, first id and channels per sound, and samples
+      // The same sounds as this disc file: count and first id, no more channels, and samples
       // inside the room the game's loader budgets for the bank.
       if (voice.bank != bank || voice.layout.count != disc_layout.count || voice.layout.base != disc_layout.base ||
-          first_channel_difference(disc_layout.channels, voice.layout.channels) >= 0 ||
+          !channels_fit(disc_layout.channels, voice.layout.channels) ||
           bank_sample_room(voice.layout) > bank->budget) continue;
       fitting.push_back(&voice);
       served.length = std::max<uint32_t>(served.length, voice.layout.data_offset + bank_sample_room(voice.layout));
@@ -5955,20 +6093,29 @@ static void publish_voices_locked(uint8_t* fst, const std::vector<FstFile>& file
       served.candidates[voice->asset->info.id] =
           std::make_shared<const std::vector<uint8_t>>(served_bank(voice->bytes, voice->layout, served.length));
       voice->used = true;
+      // A bank whose sounds are numbered alike in both languages fits both files: its own language's comes first.
+      const bool japanese = path.rfind("audio/us/", 0) != 0;
+      if (voice->fighter && (served.fighter.empty() ||
+                             voice->asset->info.target_path == std::string(bank->file) + kVoiceSuffix[japanese ? 1 : 0]))
+        served.fighter = voice->asset->info.id;
       host::log("cosmetics: voice bank of %s fits %s (%u sounds from id %u)", voice->asset->info.name.c_str(),
                 file.path.c_str(), disc_layout.count, disc_layout.base);
     }
     if (served.length != file.size) put_be32(fst + (size_t)file.index * 12 + 8, served.length);
-    next->by_start[file.start] = RuntimeAsset{std::string(), bank->file, nullptr, file.size, true, kVoiceKind,
+    served.chosen = served.fighter;
+    next->by_start[file.start] = RuntimeAsset{served.fighter, bank->file,
+                                              served.fighter.empty() ? nullptr : served.candidates[served.fighter],
+                                              file.size, true, kVoiceKind,
                                               std::string(), served.length};
     next->voice_files.push_back(std::move(served));
   }
+  for (const auto& voice : voices) next->assets += voice.fighter && voice.used;
   for (const auto& voice : voices)
     if (!voice.used)
       host::log("cosmetics: the voice bank of %s fits no %s on this disc (%u sounds from id %u); the game's own sounds are used",
                 voice.asset->info.name.c_str(), voice.bank->file, voice.layout.count, voice.layout.base);
   if (!next->voice_files.empty())
-    host::log("cosmetics: %zu sound bank files can be served by a skin's voice", next->voice_files.size());
+    host::log("cosmetics: %zu sound bank files can be served by a voice mod", next->voice_files.size());
 }
 
 // An alternate stage of the disc whose alternates are this session's stages (set_session_stage_pack):
@@ -6505,6 +6652,7 @@ static void publish_locked(uint8_t* fst, uint32_t fst_size, const std::string* o
       continue;
     }
     if (asset->info.kind == kPortraitKind) { portraits.push_back(&*asset); continue; }
+    if (asset->info.kind == kFighterVoiceKind) continue;   // publish_voices_locked
     if (asset->info.kind == "effect_visual" && effect_done[asset->info.target_path]) continue;
     if (asset->info.kind == "effect_visual") effect_done[asset->info.target_path] = true;
     std::vector<uint8_t> bytes = load_runtime_asset_locked(*asset, &error);
@@ -7755,13 +7903,14 @@ VoicePlan plan_match_voices(const MatchFighter ports[4]) {
   bool any = false;
   for (auto& file : next->voice_files) {
     // The voice a port's costume asks for on this bank file: its skin's bank, else its partner
-    // costume's, else the game's own (also when the skin's bank fits the other language only).
+    // costume's, else the fighter's chosen voice, else the game's own (also when the skin's bank fits the
+    // other language only).
     const auto wanted_by = [&](const std::string& slot) {
       const std::string own = served_skin(*next, slot);
       if (!own.empty() && file.candidates.count(own)) return own;
       const std::string partner = voice_partner(slot);
       const std::string other = partner.empty() ? std::string() : served_skin(*next, partner);
-      return !other.empty() && file.candidates.count(other) ? other : std::string();
+      return !other.empty() && file.candidates.count(other) ? other : file.fighter;
     };
     int decider = -1;
     std::string wanted;
@@ -7927,7 +8076,7 @@ uint32_t largest_fighter_growth() {
   std::vector<uint32_t> growth;
   for (const auto& entry : runtime->by_start) {
     const RuntimeAsset& a = entry.second;
-    if (a.kind == "stage_visual" || !a.bytes || a.bytes->size() <= a.vanilla_size) continue;
+    if (a.kind == "stage_visual" || a.kind == kVoiceKind || !a.bytes || a.bytes->size() <= a.vanilla_size) continue;
     growth.push_back((uint32_t)std::min<size_t>(a.bytes->size() - a.vanilla_size, 0x7FFFFFFFu));
   }
   std::sort(growth.begin(), growth.end(), std::greater<uint32_t>());

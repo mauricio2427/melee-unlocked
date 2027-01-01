@@ -11602,12 +11602,13 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
           if (!files.empty()) mod_message = import_all(files, [](const std::string& f) { return host::cosmetics::import_file(f); });
         }
         if (ImGui::IsItemHovered())
-          ImGui::SetTooltip("%s\n%s", settings_lang::text("Import a Nucleus project ZIP, costume DAT/ZIP, or stage DAT/ZIP. Select several to import them all.\n"
+          ImGui::SetTooltip("%s\n%s\n%s", settings_lang::text("Import a Nucleus project ZIP, costume DAT/ZIP, or stage DAT/ZIP. Select several to import them all.\n"
                             "Pause-screen ZIPs and GmPause.usd are supported too.\n"
                             "Stage DATs use only their matching disc file. Unsafe stage changes stay offline.\n"
                             "A portrait or stock icon PNG works too when its name says the costume\n"
                             "(\"Fox Green.png\", \"PlFxGr stock.png\"), alone or as a ZIP of pictures."),
-                            settings_lang::text("Effect mods work too (a fireball, a blaster, a shine): a fighter or effect DAT, or its ZIP."));
+                            settings_lang::text("Effect mods work too (a fireball, a blaster, a shine): a fighter or effect DAT, or its ZIP."),
+                            settings_lang::text("Voice mods too: a fighter's sound bank (.ssm), alone or in a ZIP. It is for every costume."));
         ImGui::SameLine();
         static std::vector<std::string> stage_dat_paths;
         static int stage_dat_target = 0;
@@ -11796,6 +11797,7 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
           std::map<std::string, std::vector<const CosmeticAsset*>> pictures;   // a costume's own portrait and stock icon
           std::map<std::string, std::map<std::string, std::vector<const CosmeticAsset*>>> effects;
           std::map<std::string, std::vector<const CosmeticAsset*>> fighter_sounds;
+          std::map<std::string, std::vector<const CosmeticAsset*>> fighter_voices;   // one row per fighter and language
           for (const auto& asset : installed_mods) {
             if (asset.kind == "character_costume") characters[asset.character][asset.costume].push_back(&asset);
             // One row per disc file: two imports of the same file can carry different labels.
@@ -11803,6 +11805,8 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
             else if (asset.kind == "character_portrait") pictures[asset.character + ", " + asset.costume].push_back(&asset);
             else if (asset.kind == "effect_visual") effects[asset.character][asset.costume].push_back(&asset);
             else if (asset.kind == "fighter_sound") fighter_sounds[asset.character].push_back(&asset);
+            else if (asset.kind == "fighter_voice")
+              fighter_voices[asset.character + (asset.costume == "Voice" ? "" : " (Japanese)")].push_back(&asset);
             else if (asset.kind == "pause_screen") pause_screens.push_back(&asset);
           }
           static std::string rename_id;
@@ -12142,6 +12146,10 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
           }
           if (!fighter_sounds.empty() && settings_widgets::CollapsingHeader("Fighter move sounds"))
             for (const auto& sounds : fighter_sounds) draw_resource_slot(sounds.first + " move sounds", sounds.second);
+          if (!fighter_voices.empty() && settings_widgets::CollapsingHeader("Fighter voices")) {
+            settings_hint("The fighter's own sounds, for every costume. A skin that brings its own voice keeps it.");
+            for (const auto& voice : fighter_voices) draw_resource_slot(voice.first, voice.second);
+          }
           if (!effects.empty() && settings_widgets::CollapsingHeader("Effects")) {
             if (settings_widgets::Button("Enable project effects")) {
               std::string error;

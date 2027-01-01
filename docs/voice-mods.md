@@ -1,7 +1,15 @@
-# Voice mods per skin
+# Voice mods
 
-One zip per mod: the costume, its pictures and the fighter's sounds travel together, and the
-sounds are heard only while that skin is the one worn. Both engines use the same catalog code
+A voice mod is a fighter's sound bank (`.ssm`). There are two ways to have one:
+
+- **A fighter's voice**: the bank on its own, for every costume. It needs no skin. Import the `.ssm`, or
+  the ZIP a site such as Nucleus serves, with **Mods > Import / Refresh**; it is added and selected, and a
+  restart applies it. **Mods > Fighter voices** lists the voices of each fighter; **Vanilla** there gives
+  the game's own back.
+- **A skin's voice**: one zip per mod, where the costume, its pictures and the fighter's sounds travel
+  together, and the sounds are heard only while that skin is the one worn.
+
+A skin's own voice comes before the fighter's. Both engines use the same catalog code
 (`port/runtime/host/cosmetic_mods.cpp`) and the same rules.
 
 ## How the game keeps fighter sounds
@@ -26,16 +34,19 @@ sounds are heard only while that skin is the one worn. Both engines use the same
 |---|---|
 | one or more costume files (`.dat`, `.usd`) | the skin, one per costume slot; the file itself says which slot |
 | `*.png` | portrait (`csp`, `portrait` in the name) and stock icon (`stock` in the name) |
-| one `*.ssm` | the fighter's replacement sound bank; any file name |
+| one `*.ssm` | the fighter's replacement sound bank; any file name. Without a costume file, several: one or more per fighter |
 | `mod.json` (optional) | `{"name": "Wolf", "slot": "Fox Green", "voice": "sounds/wolf.ssm"}` |
 
 - `name` is the skin's display name. `slot` (a costume by fighter and color, or by file code
   `PlFxGr`) is only needed when the zip has no costume file. `voice` picks one bank when the zip
   holds several. With a costume file in the zip, the costume file decides the slot.
 - A zip with several costumes of one fighter and one bank gives every one of them the bank.
-- A bank alone (`.ssm`, or a zip with only a bank) is attached to an installed skin: the costume
-  named by `mod.json` or by the file name (`Fox Green.ssm`), else the only selected skin of that
-  fighter, else the only installed one. With no skin to attach to, it is refused with advice.
+- A bank without a costume file (`.ssm`, or a zip with only banks, or with effects or a stage) is its
+  fighter's voice. It goes to one skin instead when `slot` in `mod.json` says its costume, or when the
+  file name does (`Fox Green.ssm`) and a skin of that costume is installed.
+- A zip with several banks and no costume adds each as the voice of its own fighter. The first of each
+  fighter is selected; one that does not fit is left out, and the message says why. With a costume in the
+  zip, several banks need `voice` in `mod.json`.
 - The bank is recognised by its own header (sound count and first id), not by its name.
 
 ## Validation (import, and again at every launch against the disc)
@@ -47,13 +58,22 @@ A bank is refused, with the reason, unless all of these hold:
    address lies inside the sample data.
 2. It has the same number of sounds and the same first sound id as the game's bank (English or
    Japanese), so every sound number keeps meaning the same thing.
-3. Every sound has the same channel count as the game's sound, so the bank takes the same room in
-   the audio heap.
+3. Its sounds have no more channels in all than the game's, so the bank takes no more room in the
+   audio heap. The loader reads each sound's channels from the bank itself, so a stereo sound can be
+   remade in mono (the Bowser bank that made this rule has six of them).
 4. Its sample data is no larger than the room the game reserves for that bank.
-5. The bank belongs to the skin's fighter.
+5. For a skin's voice, the bank belongs to the skin's fighter.
 
 At launch each bank is compared with the disc's own files. It replaces the language file it fits
 (usually one of the two) and the other language keeps the disc's sounds, with one log line.
+
+## How a fighter's voice is kept
+
+- Catalog: an entry of kind `fighter_voice`, its file in `CosmeticMods/assets/<id>/`. Its slot is the bank
+  file and its language: `koopa.ssm#voice`, or `koopa.ssm#voice-jp` for a Japanese bank, which is a
+  choice of its own (shown as `Bowser (Japanese)`).
+- The chosen voice is served from the first read of the launch, and at each match load for every costume
+  whose skin brings no bank. A choice made while the game runs waits for a restart.
 
 ## How a bank is tied to a skin
 
@@ -73,7 +93,8 @@ At launch each bank is compared with the disc's own files. It replaces the langu
 ## Two costumes of one fighter with different voices
 
 The game loads one bank per fighter, so two Foxes cannot have two voices. Rule: **the lowest
-port that plays the fighter decides the bank**, also when its choice is the game's own sounds.
+port that plays the fighter decides the bank**, also when its choice is the fighter's voice or the
+game's own sounds.
 Every other port whose skin asks for something else gets one log line
 (`cosmetics: voice: port 3's ... is not used: port 1 decides fox.ssm`). The rule depends only on
 the match's ports and the saved selection, so it gives the same result every time.
@@ -93,18 +114,21 @@ them again in that same load.
 - A load already in flight is cancelled and repeated by the game's loader itself (it does that at
   every request), so a bank is never half one voice and half another.
 - Screens that play fighter sounds without a fight (Sound Test, trophies) use the last match's
-  choice.
+  choice; before the first match, the fighter's voice.
 
 ## Online and replays
 
 Sound data only. The game asks for the same sounds at the same frames; only the samples served
 differ, and sounds are not part of the rollback checksum. Voice banks therefore stay on online
 and in replays, on both engines, and nothing is sent to the other player. One exception follows
-the skin: a skin that is shown as the standard costume online (its skeleton differs) also keeps
-the game's own voice online.
+the skin: a skin that is shown as the standard costume online (its skeleton differs) has the standard
+costume's voice: the fighter's chosen one, or the game's own.
 
 ## Mods tab and command line
 
+- **Fighter voices** has one list per fighter with an imported voice: Vanilla and each voice by name. The
+  name is the `name` of `mod.json`, else the file's; `koopa.ssm` and `files.zip` are listed as
+  "Bowser voice import". On the command line its slot is `koopa.ssm#voice`.
 - A skin with a bank is listed as `name (voice)`, with a `Voice: fox.ssm` line and a
   `Remove voice` button under its details.
 - `--import-cosmetic <zip or .ssm>` imports, `--cosmetic-status` prints `| voice fox.ssm` on the
