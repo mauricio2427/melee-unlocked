@@ -2839,6 +2839,11 @@ static int melee_main(int argc, char** argv) {
       cosmetic_deselect_requested || cosmetic_enable_effects || cosmetic_restore || cosmetic_status) {
     bool ok = true;
     if (!cosmetic_import.empty()) {
+      // Move sounds and effects are checked against the game's own files; the other kinds need no disc.
+      if (!o.iso.empty() && !host::disc_open(o.iso)) {
+        std::fprintf(stderr, "cannot open ISO %s\n", o.iso.c_str());
+        return 1;
+      }
       auto result = host::cosmetics::import_file(cosmetic_import);
       std::printf("%s\n", result.message.c_str()); ok &= result.ok;
     }

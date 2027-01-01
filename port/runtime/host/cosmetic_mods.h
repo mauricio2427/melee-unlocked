@@ -117,7 +117,9 @@ void configure(const std::string& settings_path);
 
 // DAT files, bounded single-costume ZIPs, and saved Nucleus vault ZIPs are supported. Vault
 // character variants commit as one transaction; supported project stages/effects remain subject to
-// their fail-closed runtime validation policies.
+// their fail-closed runtime validation policies. An effect mod (a fighter or effect DAT, alone or zipped)
+// is added and selected: of a fighter's file only its textures and item models are used (effect_look.h). It
+// and a fighter's move sounds need the game disc open.
 ImportResult import_file(const std::string& path);
 struct StageSlot { std::string target_path, name; };
 std::vector<StageSlot> stage_slots();
@@ -267,8 +269,8 @@ bool profile_enabled();
 // skin and its picture file: a page that draws them each frame keeps them until this changes.
 uint64_t list_revision();
 bool set_profile_enabled(bool enabled, std::string* error = nullptr);
-// Selects the first exact-ISO-validated project effect for every effect target in one profile
-// transaction. Character and stage selections are preserved.
+// Selects an exact-ISO-validated effect for every effect slot in one profile transaction: the one already
+// chosen while it still validates, else the first. Every other selection is preserved.
 bool enable_project_effects(std::string* error = nullptr);
 bool select_variant(const std::string& target_path, const std::string& asset_id,
                     std::string* error = nullptr);

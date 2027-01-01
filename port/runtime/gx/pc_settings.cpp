@@ -11602,11 +11602,12 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
           if (!files.empty()) mod_message = import_all(files, [](const std::string& f) { return host::cosmetics::import_file(f); });
         }
         if (ImGui::IsItemHovered())
-          ImGui::SetTooltip("%s", settings_lang::text("Import a Nucleus project ZIP, costume DAT/ZIP, or stage DAT/ZIP. Select several to import them all.\n"
+          ImGui::SetTooltip("%s\n%s", settings_lang::text("Import a Nucleus project ZIP, costume DAT/ZIP, or stage DAT/ZIP. Select several to import them all.\n"
                             "Pause-screen ZIPs and GmPause.usd are supported too.\n"
                             "Stage DATs use only their matching disc file. Unsafe stage changes stay offline.\n"
                             "A portrait or stock icon PNG works too when its name says the costume\n"
-                            "(\"Fox Green.png\", \"PlFxGr stock.png\"), alone or as a ZIP of pictures."));
+                            "(\"Fox Green.png\", \"PlFxGr stock.png\"), alone or as a ZIP of pictures."),
+                            settings_lang::text("Effect mods work too (a fireball, a blaster, a shine): a fighter or effect DAT, or its ZIP."));
         ImGui::SameLine();
         static std::vector<std::string> stage_dat_paths;
         static int stage_dat_target = 0;
@@ -12150,6 +12151,7 @@ bool settings_frame(SettingsState& state, RenderOptions& options) {
             if (ImGui::IsItemHovered())
               ImGui::SetTooltip("%s", settings_lang::text("Validates each move against this clean ISO and combines compatible changes.\n"
                                 "Conflicting changes are reported. Character and stage choices are preserved."));
+            settings_hint("Effect mods change how a move looks. Its damage, hitboxes, timing and speed stay the game's own. Choose Vanilla to turn one off; restart to apply it.");
             for (const auto& group : effects) {
               if (!settings_widgets::TreeNode(group.first.c_str())) continue;
               for (const auto& slot : group.second) draw_resource_slot(slot.first, slot.second);

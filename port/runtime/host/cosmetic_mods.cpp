@@ -5,6 +5,7 @@
 #include "cosmetic_mods.h"
 #include "stock_icon_cache.h"
 #include "disc_costume_metadata.h"
+#include "effect_look.h"
 #include "gameplay_policy.h"
 #include "stage_dat_safety.h"
 #include "stage_read_pin.h"
@@ -62,6 +63,7 @@ extern char** environ;
 
 namespace host::cosmetics {
 static bool fighter_sound_identity(const std::string& raw, size_t* kind, const char** character);
+static bool select_variant_locked(const std::string& target_path, const std::string& asset_id, std::string* error);
 static bool fighter_sound_overlay(const std::vector<uint8_t>& clean, const std::vector<uint8_t>& mod,
                                   size_t fighter_kind, std::vector<uint8_t>* merged, std::string* error);
 namespace {
@@ -162,6 +164,8 @@ struct RuntimeAsset {
   bool disc_parts = false;
 };
 
+// An effect file imported on its own or in a ZIP (a Nucleus download), not from a Nucleus vault.
+constexpr const char* kStandaloneEffect = "standalone_effect";
 constexpr const char* kVoiceKind = "voice_bank";
 // A standard stage file served padded to the length its random skins share (publish_locked). Not a
 // skin: no id, nothing counted, the same stage online and offline.
@@ -1448,26 +1452,7 @@ struct VisualLayout {
   std::map<uint32_t, VisualPalette> palettes;
 };
 
-uint32_t gx_image_size(uint32_t width, uint32_t height, uint32_t format,
-                       uint32_t mipmap, float max_lod) {
-  uint32_t block_width = 4, block_height = 4, block_bytes = 32;
-  switch (format) {
-    case 0: case 8: case 14: block_width = 8; block_height = 8; break;
-    case 1: case 2: case 9: block_width = 8; block_height = 4; break;
-    case 6: block_bytes = 64; break;
-    case 3: case 4: case 5: case 10: break;
-    default: return 0;
-  }
-  uint32_t levels = mipmap ? (uint32_t)max_lod + 1 : 1, total = 0;
-  for (uint32_t level = 0; level < levels; ++level) {
-    uint64_t blocks = ((uint64_t)width + block_width - 1) / block_width *
-                      (((uint64_t)height + block_height - 1) / block_height);
-    if (blocks > (UINT32_MAX - total) / block_bytes) return 0;
-    total += (uint32_t)blocks * block_bytes;
-    width = std::max(1u, width / 2); height = std::max(1u, height / 2);
-  }
-  return total;
-}
+using effect_look::gx_image_size;
 
 bool parse_visual_layout(const std::vector<uint8_t>& bytes, VisualLayout* out,
                          std::string* error) {
@@ -2049,6 +2034,10 @@ bool visual_dat_only(const std::vector<uint8_t>& clean, const std::vector<uint8_
   VisualLayout before, after;
   if (!parse_visual_layout(clean, &before, error) || !parse_visual_layout(candidate, &after, error))
     return false;
+  // A file the match reads (fighters, items, effects) is judged by the stricter rule: the images found
+  // above are any pointer with plausible numbers after it, which there includes move scripts.
+  if (std::any_of(before.roots.begin(), before.roots.end(), effect_look::gameplay_root))
+    return effect_look::textures_only(clean, candidate, error);
   if (clean.size() != candidate.size() || before.data_size != after.data_size ||
       before.relocations != after.relocations || before.images != after.images ||
       before.palettes != after.palettes ||
@@ -2148,51 +2137,15 @@ bool fighter_base_target(const std::string& lowered) {
          lowered.compare(4, 4, ".dat") == 0 && fighter_code_known(lowered.substr(2, 2));
 }
 
-bool materialize_effect_dat_impl(const std::string& target_path,
-                                 const std::vector<uint8_t>& clean,
-                                 const std::vector<uint8_t>& candidate,
-                                 std::vector<uint8_t>* runtime,
-                                 std::string* classification,
-                                 std::string* error) {
-  runtime->clear(); classification->clear();
-  const std::string target = lower(target_path);
-  if (!effect_archive_target(target) && !fighter_base_target(target)) {
-    *error = "Unsupported effect target: " + target_path + ".";
-    return false;
-  }
-  std::string texture_error;
-  if (visual_dat_only(clean, candidate, &texture_error)) {
-    *runtime = candidate;
-    *classification = "Texture-only effect validated against the exact clean ISO.";
-    return true;
-  }
-
+// Fox's and Falco's laser and illusion colors, which sit in the fighter's file outside any texture: the
+// disc's file with only those colors taken from `candidate`.
+bool merge_laser_colors(const std::string& target, const std::vector<uint8_t>& clean,
+                        const std::vector<uint8_t>& candidate, std::vector<uint8_t>* runtime,
+                        std::string* error) {
   VisualLayout base, mod;
   if (!parse_visual_layout(clean, &base, error) || !parse_visual_layout(candidate, &mod, error))
     return false;
-  if (target == "efcodata.dat") {
-    *error = "Common effect DAT changes bytes outside validated texture payloads.";
-    return false;
-  }
-  // A fighter's own effect archive holds only particle and effect model data, so a full
-  // replacement with the same roots is taken as is. It is offline only: the online rule serves the
-  // disc's file unless the change is textures alone (particles draw from the game's random seed).
-  if (effect_archive_target(target)) {
-    if (base.roots.empty() || base.roots != mod.roots) {
-      *error = "Effect DAT roots do not match the clean resource."; return false;
-    }
-    if (clean == candidate) { *error = "Effect DAT is identical to the clean resource."; return false; }
-    *runtime = candidate;
-    *classification = "Dedicated effect archive validated against the exact clean ISO.";
-    return true;
-  }
-
-  const char* fighter_root = target == "plfx.dat" ? "ftDataFox" :
-                             target == "plfc.dat" ? "ftDataFalco" : nullptr;
-  if (!fighter_root) {
-    *error = "Fighter DAT effect changes more than textures (" + texture_error + ").";
-    return false;
-  }
+  const char* fighter_root = target == "plfx.dat" ? "ftDataFox" : "ftDataFalco";
   if (!exact_root(base, fighter_root, "Clean", error) ||
       !exact_root(mod, fighter_root, "Candidate", error)) return false;
 
@@ -2249,8 +2202,70 @@ bool materialize_effect_dat_impl(const std::string& target_path,
     }
   }
   if (*runtime == clean) { *error = "Effect DAT does not change a verified particle color."; return false; }
-  *classification = "Effect colors merged into the exact clean fighter archive.";
   return true;
+}
+
+bool materialize_effect_dat_impl(const std::string& target_path,
+                                 const std::vector<uint8_t>& clean,
+                                 const std::vector<uint8_t>& candidate,
+                                 std::vector<uint8_t>* runtime,
+                                 std::string* classification,
+                                 std::string* error) {
+  runtime->clear(); classification->clear();
+  const std::string target = lower(target_path);
+  if (!effect_archive_target(target) && !fighter_base_target(target)) {
+    *error = "Unsupported effect target: " + target_path + ".";
+    return false;
+  }
+  if (clean == candidate) { *error = "This is the game's own " + target_path + ": it changes nothing."; return false; }
+  std::string texture_error;
+  if (visual_dat_only(clean, candidate, &texture_error)) {
+    *runtime = candidate;
+    *classification = "Texture-only effect validated against the exact clean ISO.";
+    return true;
+  }
+  // A fighter's own file is never taken as it is: the disc's file plays, with the mod's textures and
+  // item models laid in (effect_look.h). Fox's and Falco's laser colors are fields of their own, below.
+  const bool laser_colors = target == "plfx.dat" || target == "plfc.dat";
+  if (fighter_base_target(target)) {
+    std::string color_error;
+    if (laser_colors && merge_laser_colors(target, clean, candidate, runtime, &color_error)) {
+      *classification = "Effect colors merged into the exact clean fighter archive.";
+      return true;
+    }
+    effect_look::FighterLook look;
+    if (!effect_look::fighter_look(clean, candidate, &look, error)) {
+      runtime->clear();
+      *error = target_path + ": " + *error + "." + (laser_colors ? " Laser colors: " + color_error : std::string());
+      return false;
+    }
+    *runtime = std::move(look.file);
+    *classification = look.models ? "Only the item models and textures of this file are used." :
+                                    "Only the textures of this file are used.";
+    *classification += " Everything else in it stays the game's own: damage, hitboxes, timing and speed do not change.";
+    return true;
+  }
+
+  VisualLayout base, mod;
+  if (!parse_visual_layout(clean, &base, error) || !parse_visual_layout(candidate, &mod, error))
+    return false;
+  if (target == "efcodata.dat") {
+    *error = "Common effect DAT changes bytes outside validated texture payloads.";
+    return false;
+  }
+  // A fighter's own effect archive holds only particle and effect model data, so a full
+  // replacement with the same roots is taken as is. It is offline only: the online rule serves the
+  // disc's file unless the change is textures alone (particles draw from the game's random seed).
+  if (effect_archive_target(target)) {
+    if (base.roots.empty() || base.roots != mod.roots) {
+      *error = "Effect DAT roots do not match the clean resource."; return false;
+    }
+    *runtime = candidate;
+    *classification = "Dedicated effect archive validated against the exact clean ISO.";
+    return true;
+  }
+  *error = "Unsupported effect target: " + target_path + ".";
+  return false;
 }
 
 std::string companion_label(const ZipEntry& entry) {
@@ -2451,14 +2466,7 @@ std::string effect_scope(const AssetRecord& asset) {
   return lower(id.substr(begin + 1, end == std::string::npos ? end : end - begin - 1));
 }
 
-std::string effect_label(const std::string& scope) {
-  if (scope == "upb") return "Fire Fox";
-  if (scope == "shine") return "Reflector (Shine)";
-  if (scope == "sideb") return "Fox Illusion";
-  if (scope == "laser") return "Laser";
-  if (scope == "common_shield") return "Shields";
-  return scope;
-}
+std::string effect_label(const std::string& scope) { return effect_look::part_label(scope); }
 
 std::string selection_key(const AssetRecord& asset) {
   return asset.info.target_path + (asset.info.kind == "effect_visual" ? "#" + effect_scope(asset) :
@@ -2540,17 +2548,24 @@ static std::string stadium_form_file(const std::string& filename) {
 // The disc archive an effect DAT replaces, from its root: "effMarioDataTable" is EfMrData.dat and
 // "ftDataMario" is PlMr.dat. Nucleus names its files freely, so the root is the reliable name.
 bool effect_target_from_roots(const std::vector<std::string>& roots, std::string* path) {
-  if (roots.size() != 1) return false;
-  const std::string& root = roots[0];
-  for (const auto& family : families) {
-    if (root == std::string("eff") + family.root_name + "DataTable") {
-      *path = std::string("Ef") + family.file_code + "Data.dat"; return true;
+  std::string found;
+  for (const auto& root : roots) {   // Link's and the Ice Climbers' files have other roots beside this one
+    std::string target;
+    if (root == "effCommonDataTable") target = "EfCoData.dat";
+    else if (root == "effIceclimberDataTable") target = "EfIcData.dat";
+    for (const auto& family : families) {
+      if (root == std::string("eff") + family.root_name + "DataTable")
+        target = std::string("Ef") + family.file_code + "Data.dat";
+      else if (root == std::string("ftData") + family.root_name)
+        target = std::string("Pl") + family.file_code + ".dat";
     }
-    if (root == std::string("ftData") + family.root_name) {
-      *path = std::string("Pl") + family.file_code + ".dat"; return true;
-    }
+    if (target.empty()) continue;
+    if (!found.empty()) return false;
+    found = target;
   }
-  return false;
+  if (found.empty()) return false;
+  *path = found;
+  return true;
 }
 
 bool effect_target(const std::string& character, const std::string& scope,
@@ -3340,7 +3355,9 @@ bool compose_effects_locked(const std::string& target,
     if (materialized.size() != clean.size()) {
       // A full archive replacement of another length cannot be merged with other choices.
       if (choices.size() != 1) {
-        *error = "Effect materialization changed the clean resource size."; return false;
+        *error = choice->info.name + " brings models of its own for " + target +
+                 " and cannot be combined with another effect in the same file. Set the other one to Vanilla first.";
+        return false;
       }
       *combined = std::move(materialized);
       return true;
@@ -3466,7 +3483,8 @@ ImportResult install_vault_locked(const fs::path& source, VaultPlan plan,
     std::string identity = sha256_text(resource.source_id + "\n" + resource.target_path + "\n" + digest);
     if (identity.empty()) { result.message = "A Nucleus resource identity could not be hashed."; return result; }
     std::string id = (resource_source_kind == "nucleus_project" ? "nucleus-resource-" :
-                      resource_source_kind == "pause_screen" ? "pause-" : "stage-") + identity;
+                      resource_source_kind == "pause_screen" ? "pause-" :
+                      resource_source_kind == kStandaloneEffect ? "effect-" : "stage-") + identity;
     auto existing = std::find_if(next_assets.begin(), next_assets.end(), [&](const AssetRecord& item) {
       return item.source_kind == resource_source_kind && item.source_id == resource.source_id;
     });
@@ -3513,6 +3531,8 @@ ImportResult install_vault_locked(const fs::path& source, VaultPlan plan,
     }
     std::string visual_error, classification;
     std::vector<uint8_t> effect_runtime;
+    // An effect added on its own was validated by the import, which also selects it (install_effects_locked).
+    if (resource_source_kind == kStandaloneEffect) continue;
     bool validated_now = resource.kind == "stage_visual" || resource.kind == "pause_screen" ||
         materialize_effect_with_open_disc(resource.target_path, resource.bytes, &effect_runtime,
                                           &classification, &visual_error);
@@ -4843,6 +4863,145 @@ ImportResult import_stage_dat(const std::string& path_text, const std::string& t
   return result;
 }
 
+// ---- effect mods imported on their own (a fireball, a blaster, a shine) ----
+
+struct EffectFile {
+  std::string target;   // the disc file it replaces ("PlMr.dat", "EfMrData.dat")
+  std::string member;   // its name in the ZIP, empty for a loose file
+  std::vector<uint8_t> bytes;
+};
+// The disc file an effect mod's DAT is for: what its root says, whatever the file is called. A file too
+// damaged to have roots goes by its name, so the player is told which file is damaged.
+static bool effect_file_target(const std::vector<uint8_t>& bytes, const std::string& filename, std::string* target) {
+  effect_look::Archive archive{bytes};
+  if (archive.parse()) {
+    std::vector<std::string> roots;
+    for (const auto& root : archive.roots) roots.push_back(root.first);
+    return effect_target_from_roots(roots, target);
+  }
+  const std::string name = path_filename_utf8(fs::u8path(filename));
+  if (!effect_archive_target(lower(name)) && !fighter_base_target(lower(name))) return false;
+  *target = name;
+  return true;
+}
+static std::string effect_group(const std::string& target) {
+  const std::string code = lower(target.substr(2, 2));
+  if (code == "co") return "Global";
+  if (code == "ic") return "Ice Climbers";
+  for (const auto& family : families) if (lower(family.file_code) == code) return family.display_name;
+  return code;
+}
+
+// Adds each file's look to the catalog and selects it: importing a mod is asking for it. What the file has
+// besides its look is not installed, except a fighter's move sounds, which are a choice of their own.
+static ImportResult install_effects_locked(const fs::path& source, std::vector<EffectFile> files,
+                                           const std::string& mod_name, const VaultCompanionPlan& preview) {
+  ImportResult result;
+  std::string error;
+  if (!mutable_profile_locked(&error)) { result.message = error; return result; }
+  VaultPlan plan;
+  std::string added, refused;
+  std::map<std::string, std::string> notes;   // by source id: what of the file is used
+  const auto say = [](std::string* text, const std::string& line) { *text += (text->empty() ? "" : " ") + line; };
+  for (auto& file : files) {
+    uint32_t offset = 0, size = 0;
+    if (!host::disc_find_file(file.target, &offset, &size)) {
+      say(&refused, file.target + ": an effect mod is compared with the game's own file, so your Melee disc has to be open. "
+                    "Import it from the settings inside the game.");
+      continue;
+    }
+    std::vector<uint8_t> served;
+    std::string classification, reason;
+    const bool fighter = fighter_base_target(lower(file.target));
+    const bool usable = materialize_effect_with_open_disc(file.target, file.bytes, &served, &classification, &reason);
+    if (fighter) {
+      const ImportResult sounds = install_fighter_sound_locked(fs::u8path(file.target), file.target, file.bytes);
+      if (sounds.ok) {
+        say(&added, sounds.message);
+        result.ok = true; result.already_present = sounds.already_present; result.asset_id = sounds.asset_id;
+        if (!usable) continue;
+      }
+    }
+    if (!usable) { say(&refused, reason.rfind(file.target, 0) == 0 ? reason : file.target + ": " + reason); continue; }
+    const std::string digest = sha256(file.bytes);
+    if (digest.empty()) { result.message = "The effect file could not be hashed."; return result; }
+    std::string part = "effects";
+    if (fighter) {
+      std::vector<uint8_t> clean(size);
+      if (host::disc_read(offset, clean.data(), size))
+        part = effect_look::changed_part(clean, served, lower(file.target.substr(2, 2)));
+      if (classification.rfind("Effect colors", 0) == 0) part = "laser";
+    } else if (lower(file.target) == "efcodata.dat") part = "common";
+    VaultResourcePlan effect;
+    effect.group = effect_group(file.target);
+    effect.source_id = "effect:" + effect.group + ":" + part + ":" + digest;
+    effect.kind = "effect_visual";
+    effect.target_path = file.target;
+    effect.slot = effect_label(part);
+    effect.source_member = file.member;
+    // Nucleus downloads are all called files.zip, which names nothing.
+    std::string name = !mod_name.empty() ? mod_name : path_filename_utf8(source.stem());
+    if (lower(name) == "files" || lower(name) == "download" || lower(name) == lower(file.target.substr(0, file.target.size() - 4)))
+      name = effect.slot + " import";
+    else if (files.size() > 1) name += ", " + effect.slot;
+    const std::string key = file.target + "#" + part, plain = name;
+    const auto taken = [&](const std::string& wanted) {
+      return std::any_of(g_assets.begin(), g_assets.end(), [&](const AssetRecord& item) {
+        return selection_key(item) == key && item.info.name == wanted && item.source_id != effect.source_id;
+      });
+    };
+    for (int number = 2; taken(name); ++number) name = plain + " " + std::to_string(number);
+    effect.display_name = name;
+    effect.bytes = std::move(file.bytes);
+    if (!preview.bytes.empty()) effect.companions.push_back(preview);
+    notes[effect.source_id] = classification;
+    plan.resources.push_back(std::move(effect));
+  }
+  if (plan.resources.empty()) {
+    result.message = added + (added.empty() || refused.empty() ? "" : " ") + refused;
+    g_message = result.message;
+    return result;
+  }
+  const bool with_sounds = result.ok;
+  const ImportResult stored = install_vault_locked(source, std::move(plan), kStandaloneEffect);
+  if (!stored.ok) {
+    result.message = added + (added.empty() ? "" : " ") + stored.message;
+    g_message = result.message;
+    return result;
+  }
+  result.ok = true;
+  result.already_present = stored.already_present && (!with_sounds || result.already_present);
+  for (const auto& note : notes) {
+    const auto asset = std::find_if(g_assets.begin(), g_assets.end(), [&](const AssetRecord& item) {
+      return item.source_kind == kStandaloneEffect && item.source_id == note.first;
+    });
+    if (asset == g_assets.end()) continue;
+    result.asset_id = asset->info.id;
+    const std::string name = asset->info.name, where = asset->info.character + ", " + asset->info.costume + " (" + asset->info.target_path + ")";
+    const bool selected = select_variant_locked(selection_key(*asset), asset->info.id, &error);
+    say(&added, name + (selected ? " added and selected for " + where + ". " + note.second
+                                 : " added for " + where + " but not selected: " + error));
+  }
+  result.message = added + (refused.empty() ? "" : " Left out: " + refused);
+  g_message = result.message;
+  return result;
+}
+
+// The picture a mod ZIP shows itself with: its first screenshot, else any PNG.
+static VaultCompanionPlan zip_preview(const fs::path& path, const std::vector<ZipEntry>& entries) {
+  const ZipEntry* screenshot = nullptr;
+  for (const auto& entry : entries) {
+    if (lower(fs::path(entry.name).extension().string()) != ".png") continue;
+    if (!screenshot || lower(entry.name).find("screenshot_0") != std::string::npos) screenshot = &entry;
+  }
+  VaultCompanionPlan preview;
+  std::string error;
+  if (!screenshot || !extract_zip_member(path, *screenshot, &preview.bytes, &error) || !png_companion(preview.bytes, &error)) return {};
+  preview.kind = "preview";
+  preview.source_member = screenshot->name;
+  return preview;
+}
+
 ImportResult import_file(const std::string& path_text) {
   {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -4859,6 +5018,9 @@ ImportResult import_file(const std::string& path_text) {
   ModManifest manifest;
   std::vector<uint8_t> voice;
   std::string voice_member;
+  // The effect files that came with a single costume, and the ZIP's picture for them.
+  std::vector<EffectFile> costume_effects;
+  VaultCompanionPlan effect_preview;
   if (extension == ".ssm") {
     // A sound bank on its own: it becomes the voice of an installed skin of its fighter.
     if (!read_bounded(path, kMaxAssetBytes, &bytes, &error)) return {false, false, {}, error};
@@ -4889,6 +5051,16 @@ ImportResult import_file(const std::string& path_text) {
       VaultPlan plan; plan.resources.push_back(std::move(pause));
       std::lock_guard<std::mutex> lock(g_mutex);
       return install_vault_locked(path, std::move(plan), "pause_screen");
+    }
+    std::string effect_file;
+    if (effect_file_target(bytes, path_filename_utf8(path), &effect_file)) {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      std::vector<EffectFile> files;
+      files.push_back({effect_file, {}, std::move(bytes)});
+      ImportResult result = install_effects_locked(path, std::move(files), {}, {});
+      if (result.ok && std::atomic_load(&g_runtime)->initialized) result.message += " Restart to apply it.";
+      g_message = result.message;
+      return result;
     }
     size_t sound_kind = 0; const char* sound_character = nullptr;
     if (fighter_sound_identity(path_filename_utf8(path), &sound_kind, &sound_character)) {
@@ -4964,6 +5136,7 @@ ImportResult import_file(const std::string& path_text) {
     std::vector<std::pair<ZipEntry, testing::DatInspection>> recognized;
     std::vector<std::vector<uint8_t>> recognized_bytes;
     std::vector<VaultResourcePlan> stage_resources;
+    std::vector<EffectFile> effect_files;
     uint32_t candidates = 0;
     for (const auto& entry : entries) {
       if (!dat_extension(entry.name)) continue;
@@ -4977,7 +5150,9 @@ ImportResult import_file(const std::string& path_text) {
         recognized_bytes.push_back(std::move(candidate));
       } else {
         std::string target, slot;
-        if (stage_dat_target(entry.name, &target, &slot)) {
+        if (effect_file_target(candidate, entry.name, &target)) {
+          effect_files.push_back({target, entry.name, std::move(candidate)});
+        } else if (stage_dat_target(entry.name, &target, &slot)) {
           VaultResourcePlan stage;
           if (!make_standalone_stage(path, entry.name, std::move(candidate), &stage, &error))
             return {false, false, {}, "Stage " + entry.name + " rejected: " + error};
@@ -4985,29 +5160,32 @@ ImportResult import_file(const std::string& path_text) {
         }
       }
     }
+    // A skin or a stage can bring its effects along: they go in after it, and its message stays the first.
+    const auto add_effects_locked = [&](ImportResult* result) {
+      if (effect_files.empty() || !result->ok) return;
+      const ImportResult effects = install_effects_locked(path, std::move(effect_files), manifest.name, zip_preview(path, entries));
+      effect_files.clear();
+      result->message += (effects.ok ? " " : " Its effects were left out: ") + effects.message;
+    };
+    if (!effect_files.empty() && stage_resources.empty() && recognized.empty()) {
+      std::lock_guard<std::mutex> lock(g_mutex);
+      ImportResult result = install_effects_locked(path, std::move(effect_files), manifest.name, zip_preview(path, entries));
+      if (result.ok && !voice.empty()) result.message += " Its voice bank was left out: a voice belongs to a skin, so import the .ssm on its own.";
+      if (result.ok && std::atomic_load(&g_runtime)->initialized) result.message += " Restart to apply it.";
+      g_message = result.message;
+      return result;
+    }
     if (!stage_resources.empty()) {
       if (!recognized.empty())
         return {false, false, {}, "ZIP mixes costumes and stages; import separate archives."};
       VaultPlan plan;
-      const ZipEntry* screenshot = nullptr;
-      for (const auto& entry : entries) {
-        if (lower(fs::path(entry.name).extension().string()) != ".png") continue;
-        if (!screenshot || lower(entry.name).find("screenshot_0") != std::string::npos)
-          screenshot = &entry;
-      }
-      if (screenshot) {
-        std::vector<uint8_t> preview;
-        std::string preview_error;
-        if (extract_zip_member(path, *screenshot, &preview, &preview_error) &&
-            png_companion(preview, &preview_error)) {
-          for (auto& stage : stage_resources)
-            stage.companions.push_back({"preview", screenshot->name, preview});
-        }
-      }
+      const VaultCompanionPlan preview = zip_preview(path, entries);
+      if (!preview.bytes.empty()) for (auto& stage : stage_resources) stage.companions.push_back(preview);
       plan.stage_records = stage_resources.size();
       plan.resources = std::move(stage_resources);
       std::lock_guard<std::mutex> lock(g_mutex);
       ImportResult result = install_vault_locked(path, std::move(plan), "standalone_stage");
+      add_effects_locked(&result);
       if (result.ok && std::atomic_load(&g_runtime)->initialized)
         result.message += " Restart to apply the staged profile safely.";
       g_message = result.message;
@@ -5055,7 +5233,7 @@ ImportResult import_file(const std::string& path_text) {
       }
     }
     if (recognized.empty())
-      return {false, false, {}, "ZIP contains no valid DAT for a supported costume or stage resource."};
+      return {false, false, {}, "ZIP contains no valid DAT for a supported costume, stage or effect resource."};
     // The same costume twice (a .dat and its .usd with the same content) is one costume.
     for (size_t i = 0; i < recognized.size(); ++i)
       for (size_t k = recognized.size(); k-- > i + 1;)
@@ -5112,6 +5290,7 @@ ImportResult import_file(const std::string& path_text) {
         result.message = std::to_string(installed) + " costumes imported from " + path_filename_utf8(path) +
                          (voice.empty() ? std::string(".") : ", each with the voice bank " +
                               path_filename_utf8(fs::u8path(voice_member)) + ".");
+        add_effects_locked(&result);
         if (std::atomic_load(&g_runtime)->initialized) result.message += " Restart to apply the staged profile safely.";
       } else if (installed) {
         result.message = std::to_string(installed) + " of " + std::to_string(recognized.size()) +
@@ -5138,13 +5317,19 @@ ImportResult import_file(const std::string& path_text) {
         return {false, false, {}, error};
       companions.push_back(std::move(companion));
     }
+    costume_effects = std::move(effect_files);
+    if (!costume_effects.empty()) effect_preview = zip_preview(path, entries);
   } else {
-    return {false, false, {}, "Choose a costume or stage .dat, .usd or .zip, a portrait .png, a voice bank .ssm, or a Nucleus vault .zip."};
+    return {false, false, {}, "Choose a costume, stage or effect .dat, .usd or .zip, a portrait .png, a voice bank .ssm, or a Nucleus vault .zip."};
   }
   std::lock_guard<std::mutex> lock(g_mutex);
   ImportResult result = install_asset_locked(path, extension == ".zip" ? "zip" : "dat", member,
                                              std::move(bytes), dat, std::move(companions));
   finish_mod_locked(&result, manifest, {}, voice, voice_member);
+  if (result.ok && !costume_effects.empty()) {
+    const ImportResult effects = install_effects_locked(path, std::move(costume_effects), manifest.name, effect_preview);
+    result.message += (effects.ok ? " " : " Its effects were left out: ") + effects.message;
+  }
   if (result.ok && std::atomic_load(&g_runtime)->initialized)
     result.message += " Restart to apply the staged profile safely.";
   g_message = result.message;
@@ -5548,14 +5733,20 @@ bool enable_project_effects(std::string* error) {
   std::lock_guard<std::mutex> lock(g_mutex);
   if (!mutable_profile_locked(error)) return false;
 
-  // Select one validated variant for each move, then ensure the selected moves
-  // compose without writing different values to the same clean-resource byte.
+  // Select one validated variant for each move (the one already chosen when it still validates), then
+  // ensure the selected moves compose without writing different values to the same clean-resource byte.
   std::map<std::string, bool> targets;
   std::map<std::string, bool> disc_targets;
   std::map<std::string, std::string> selections;
   std::map<std::string, std::string> failures;
-  for (auto& asset : g_assets) {
-    if (asset.info.kind != "effect_visual") continue;
+  std::vector<AssetRecord*> effects;
+  for (auto& asset : g_assets) if (asset.info.kind == "effect_visual") effects.push_back(&asset);
+  std::stable_partition(effects.begin(), effects.end(), [](const AssetRecord* asset) {
+    const auto chosen = g_profile.selections.find(selection_key(*asset));
+    return chosen != g_profile.selections.end() && chosen->second == asset->info.id;
+  });
+  for (AssetRecord* effect : effects) {
+    AssetRecord& asset = *effect;
     const std::string& target = asset.info.target_path;
     const std::string key = selection_key(asset);
     targets[key] = true;
@@ -5601,10 +5792,7 @@ bool enable_project_effects(std::string* error) {
   }
 
   Profile previous = g_profile;
-  for (auto it = g_profile.selections.begin(); it != g_profile.selections.end();) {
-    if (it->first.find('#') != std::string::npos) it = g_profile.selections.erase(it);
-    else ++it;
-  }
+  // Only the effects' own slots: move sounds and portraits have a '#' in theirs too.
   for (const auto& selection : selections)
     g_profile.selections[selection.first] = selection.second;
   for (const auto& target : disc_targets) {
@@ -5621,9 +5809,7 @@ bool enable_project_effects(std::string* error) {
   return true;
 }
 
-bool select_variant(const std::string& target_path, const std::string& asset_id, std::string* error) {
-  std::string local; if (!error) error = &local;
-  std::lock_guard<std::mutex> lock(g_mutex);
+static bool select_variant_locked(const std::string& target_path, const std::string& asset_id, std::string* error) {
   if (!mutable_profile_locked(error)) return false;
   auto asset = std::find_if(g_assets.begin(), g_assets.end(), [&](const AssetRecord& item) {
     return item.info.id == asset_id && selection_key(item) == target_path;
@@ -5657,6 +5843,12 @@ bool select_variant(const std::string& target_path, const std::string& asset_id,
   if (!save_profile_locked(error)) { g_profile = std::move(previous); return false; }
   g_message = asset->info.name + " selected for " + target_path + "; restart to apply it.";
   return true;
+}
+
+bool select_variant(const std::string& target_path, const std::string& asset_id, std::string* error) {
+  std::string local; if (!error) error = &local;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return select_variant_locked(target_path, asset_id, error);
 }
 
 bool disable_target(const std::string& target_path, std::string* error) {
@@ -6467,19 +6659,45 @@ static void publish_locked(uint8_t* fst, uint32_t fst_size, const std::string* o
       if (asset->info.kind == "effect_visual") {
         std::vector<uint8_t> clean(disc_file.size);
         std::string validation_error;
-        const std::string name = lower(disc_file.path);
-        const bool colour_only = name.find("plfx.dat") != std::string::npos || name.find("plfc.dat") != std::string::npos;
+        // A fighter's file is the disc's own with only looks laid in (materialize_effect_dat_impl, just
+        // above through compose_effects_locked), never the mod's, so it always plays the same.
+        const bool fighter_file = fighter_base_target(lower(asset->info.target_path));
         const bool clean_read = host::disc_read(disc_file.start, clean.data(), disc_file.size);
-        online_allowed = clean_read && (colour_only || visual_dat_only(clean, served, &validation_error));
-        if (online_allowed && colour_only) validation_error = "particle colours only";
-        else if (online_allowed) validation_error = "textures only";
+        const bool textures = clean_read && visual_dat_only(clean, served, &validation_error);
+        online_allowed = clean_read && (fighter_file || textures);
+        if (textures) validation_error = "textures only";
+        else if (online_allowed)
+          validation_error = served.size() == clean.size() ? "particle colours only" : "item models and textures only";
         // Changed effect models (a remade shine or laser) start the same particles at the same frames:
         // effect_draws_only proves it, and the file is served online as it is.
-        if (!online_allowed && clean_read && !colour_only)
+        if (!online_allowed && clean_read)
           online_allowed = effect_draws_only(clean, served, &validation_error);
         host::log("cosmetics: effect %s %s online (%s)", disc_file.path.c_str(),
                   online_allowed ? "allowed" : "uses vanilla", validation_error.c_str());
         online_reason = online_allowed ? validation_error : "changes more than its look (" + validation_error + ")";
+      }
+      // A fighter's move sounds and its effects are in one file: with both chosen, the file with the effect
+      // takes the sounds, which are the only bytes where the other differs from the disc's.
+      if (asset->info.kind == "effect_visual" || asset->info.kind == "fighter_sound") {
+        const auto other = next->by_start.find(disc_file.start);
+        if (other != next->by_start.end() && other->second.kind != asset->info.kind &&
+            (other->second.kind == "effect_visual" || other->second.kind == "fighter_sound")) {
+          std::vector<uint8_t> clean(disc_file.size);
+          const bool effect_now = asset->info.kind == "effect_visual";
+          const std::vector<uint8_t> sounds = effect_now ? *other->second.bytes : served;
+          if (!effect_now) served = *other->second.bytes;
+          if (host::disc_read(disc_file.start, clean.data(), disc_file.size) && clean.size() >= 0x20 &&
+              sounds.size() == clean.size()) {
+            const size_t end = std::min<size_t>(0x20ull + be32(clean.data() + 4), std::min(clean.size(), served.size()));
+            for (size_t at = 0x20; at < end; ++at) if (sounds[at] != clean[at]) served[at] = sounds[at];
+          }
+          if (!effect_now) {   // the entry stays the effect's, with its online verdict
+            other->second.bytes = std::make_shared<const std::vector<uint8_t>>(std::move(served));
+            host::log("cosmetics: %s takes the move sounds of %s", disc_file.path.c_str(), asset->info.name.c_str());
+            applied = true;
+            continue;
+          }
+        }
       }
       if (asset->info.kind == "character_costume") {
         // Online the game plays the disc's own costume (the alias entry the FST gets for a file that is
@@ -7762,7 +7980,7 @@ std::string choose_import_file() {
   wchar_t file[32768]{};
   OPENFILENAMEW dialog{}; dialog.lStructSize = sizeof dialog;
   dialog.hwndOwner = GetActiveWindow();
-  dialog.lpstrFilter = L"Cosmetic imports (*.zip;*.dat;*.usd;*.png;*.ssm)\0*.zip;*.dat;*.usd;*.png;*.ssm\0Costume or stage file (*.dat;*.usd)\0*.dat;*.usd\0ZIP archive (*.zip)\0*.zip\0Portrait or stock icon (*.png)\0*.png\0Voice bank (*.ssm)\0*.ssm\0";
+  dialog.lpstrFilter = L"Cosmetic imports (*.zip;*.dat;*.usd;*.png;*.ssm)\0*.zip;*.dat;*.usd;*.png;*.ssm\0Costume, stage or effect file (*.dat;*.usd)\0*.dat;*.usd\0ZIP archive (*.zip)\0*.zip\0Portrait or stock icon (*.png)\0*.png\0Voice bank (*.ssm)\0*.ssm\0";
   dialog.lpstrFile = file; dialog.nMaxFile = (DWORD)std::size(file);
   dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
   return GetOpenFileNameW(&dialog) ? wide_to_utf8(file) : std::string();
@@ -7772,7 +7990,7 @@ std::vector<std::string> choose_import_files() {
   std::vector<wchar_t> buffer(1 << 20);   // room for a few thousand names
   OPENFILENAMEW dialog{}; dialog.lStructSize = sizeof dialog;
   dialog.hwndOwner = GetActiveWindow();
-  dialog.lpstrFilter = L"Cosmetic imports (*.zip;*.dat;*.usd;*.png;*.ssm)\0*.zip;*.dat;*.usd;*.png;*.ssm\0Costume or stage file (*.dat;*.usd)\0*.dat;*.usd\0ZIP archive (*.zip)\0*.zip\0Portrait or stock icon (*.png)\0*.png\0Voice bank (*.ssm)\0*.ssm\0";
+  dialog.lpstrFilter = L"Cosmetic imports (*.zip;*.dat;*.usd;*.png;*.ssm)\0*.zip;*.dat;*.usd;*.png;*.ssm\0Costume, stage or effect file (*.dat;*.usd)\0*.dat;*.usd\0ZIP archive (*.zip)\0*.zip\0Portrait or stock icon (*.png)\0*.png\0Voice bank (*.ssm)\0*.ssm\0";
   dialog.lpstrFile = buffer.data(); dialog.nMaxFile = (DWORD)buffer.size();
   dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
   std::vector<std::string> files;

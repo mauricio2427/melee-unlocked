@@ -221,6 +221,49 @@ std::vector<uint8_t> effect_dat(const std::string& root, uint16_t color = 0xfc00
   bytes[0x20 + 0x700] = scalar;
   return bytes;
 }
+// A fighter's file with what it throws in it, laid out as on the disc: a fireball and a cape (ftData +0x48,
+// places 0 and 2), each a model with one texture and its palette; a block of move data that a loose reading
+// takes for a 16 by 16 image; and the move scripts with their sounds.
+namespace item_dat_at {
+constexpr uint32_t fireball_texture = 0x180, fireball_pixels = 0x300, fireball_palette = 0x340,
+                   cape_pixels = 0x540, cape_palette = 0x580, moves = 0x600, motions = 0xA00;
+}
+std::vector<uint8_t> item_dat(const std::string& root = "ftDataMario", uint32_t motion_count = 303) {
+  using namespace item_dat_at;
+  const uint32_t script = motions + motion_count * 0x18, data_size = script + 0x40;
+  std::vector<uint8_t> data(data_size, 0);
+  std::vector<uint32_t> pointers;
+  const auto point = [&](uint32_t at, uint32_t to) { be32(data, at, to); pointers.push_back(at); };
+  const auto texture = [&](uint32_t object, uint32_t image, uint32_t pixels, uint32_t palette, uint32_t colors, uint32_t entries) {
+    point(object + 0x4C, image); point(object + 0x50, palette);
+    point(image, pixels); be32(data, image + 4, 0x00080008); be32(data, image + 8, 9);   // CI8, 8 by 8
+    point(palette, colors); be32(data, palette + 4, 1); be32(data, palette + 12, entries << 16);
+  };
+  point(0x04, moves); point(0x08, 0x5A0); point(0x0C, motions); point(0x48, 0x60);
+  be32(data, 0x10, 0x3F800000);
+  point(0x60, 0x80); point(0x68, 0xA0);
+  point(0x80 + 0x10, 0xC0); point(0xA0 + 0x10, 0xD0);
+  point(0xC0, 0x100); point(0xD0, 0x140);
+  point(0x100 + 0x10, fireball_texture); point(0x140 + 0x10, 0x1E0);
+  texture(fireball_texture, 0x240, fireball_pixels, 0x260, fireball_palette, 246);   // Luigi's has 246 colors
+  texture(0x1E0, 0x280, cape_pixels, 0x2A0, cape_palette, 16);
+  point(0x5C0, moves); be32(data, 0x5C4, 0x00100010); be32(data, 0x5C8, 6);
+  for (uint32_t i = 0; i < 0x400; ++i) data[moves + i] = (uint8_t)(i * 7 + 1);
+  for (uint32_t i = 0; i < motion_count; ++i) point(motions + i * 0x18 + 0x0C, script);
+  be32(data, script, 0x11u << 26); be32(data, script + 4, 0x11111111); be32(data, script + 8, 0x22222222);
+  std::sort(pointers.begin(), pointers.end());
+  std::vector<uint8_t> bytes(0x20 + data_size + pointers.size() * 4 + 8 + root.size() + 1, 0);
+  be32(bytes, 0, (uint32_t)bytes.size()); be32(bytes, 4, data_size);
+  be32(bytes, 8, (uint32_t)pointers.size()); be32(bytes, 12, 1);
+  std::copy(data.begin(), data.end(), bytes.begin() + 0x20);
+  for (size_t i = 0; i < pointers.size(); ++i) be32(bytes, 0x20 + data_size + i * 4, pointers[i]);
+  std::memcpy(bytes.data() + bytes.size() - root.size() - 1, root.c_str(), root.size() + 1);
+  return bytes;
+}
+std::vector<uint8_t> with_bytes(std::vector<uint8_t> file, uint32_t at, uint32_t count, uint8_t value) {
+  std::fill(file.begin() + 0x20 + at, file.begin() + 0x20 + at + count, value);
+  return file;
+}
 std::vector<uint8_t> costume_dat(const std::string& root, bool material_animation = true) {
   std::vector<std::string> roots{root + "_Share_joint"};
   if (material_animation) roots.push_back(root + "_Share_matanim_joint");
@@ -616,6 +659,192 @@ static void test_effect_draws_only() {
   check(host::cosmetics::effect_draws_only(rotation, turned, &why), "another rotation only changes the look");
 }
 
+// An effect mod is a whole fighter or effect file, alone or zipped (a Nucleus download): what it may change,
+// what is refused and why, and how it is chosen, combined and turned off.
+static void test_standalone_effects(const fs::path& folder) {
+  using namespace item_dat_at;
+  namespace cosmetics = host::cosmetics;
+  std::error_code ec;
+  std::vector<uint8_t> served; std::string kind, error;
+  const auto materialize = [&](const char* target, const std::vector<uint8_t>& clean, const std::vector<uint8_t>& mod) {
+    error.clear();
+    return cosmetics::testing::materialize_effect_dat(target, clean, mod, &served, &kind, &error);
+  };
+  const auto clean = item_dat();
+  const auto fireball = with_bytes(with_bytes(clean, fireball_pixels, 64, 0x55), fireball_palette, 492, 0xA5);
+  const auto cape = with_bytes(clean, cape_pixels, 64, 0x66);
+  check(cosmetics::testing::visual_dat_only(clean, fireball, &error), "another fireball texture and palette is textures only");
+  check(!cosmetics::testing::visual_dat_only(clean, with_bytes(clean, moves + 0x40, 4, 0), &error) &&
+            error.find("non-texture data") != std::string::npos,
+        "move data that reads as an image is not a texture");
+  check(materialize("PlMr.dat", clean, fireball) && served == fireball, "an effect mod's textures are used as they are");
+  const auto mixed = with_bytes(with_bytes(fireball, moves + 0x40, 4, 0), 0x10, 4, 0x40);
+  check(materialize("PlMr.dat", clean, mixed) && served == fireball &&
+            kind.find("damage, hitboxes, timing and speed do not change") != std::string::npos,
+        "a mod that also changes moves and attributes gives only its textures");
+  check(!materialize("PlMr.dat", clean, with_bytes(clean, moves + 0x40, 4, 0)) && served.empty() &&
+            error.find("changes no texture or item model") != std::string::npos,
+        "a mod that only changes moves is refused");
+  check(!materialize("PlMr.dat", clean, clean) && error.find("game's own PlMr.dat") != std::string::npos,
+        "the game's own file is refused as a mod");
+  check(!materialize("PlMr.dat", clean, std::vector<uint8_t>(fireball.begin(), fireball.begin() + 0x900)) &&
+            error.find("damaged") != std::string::npos,
+        "a truncated fighter file is refused as damaged");
+  // A remade model: the file grows by it, and what the match reads is still the disc's.
+  const auto remade = with_bytes(with_bytes(clean, fireball_texture + 0x20, 4, 0x3F), moves + 0x40, 4, 0);
+  check(materialize("PlMr.dat", clean, remade) && served.size() > clean.size() &&
+            std::equal(clean.begin() + 0x20 + moves, clean.begin() + 0x20 + moves + 0x400, served.begin() + 0x20 + moves) &&
+            std::equal(clean.begin() + 0x20, clean.begin() + 0x20 + 0x48, served.begin() + 0x20) &&
+            kind.find("item models") != std::string::npos,
+        "a remade fireball model is used and the moves stay the disc's");
+  const auto remade_file = served;
+
+  // Import, selection and what the game reads.
+  const fs::path root = folder / L"standalone-effects";
+  fs::create_directories(root, ec);
+  g_disc_table.clear(); g_disc_target.clear();
+  cosmetics::configure((root / L"port-settings.ini").string());
+  const auto import_as = [&](const wchar_t* name, const std::vector<uint8_t>& bytes) {
+    write_file(root / name, bytes);
+    return cosmetics::import_file((root / name).u8string());
+  };
+  auto result = import_as(L"PlMr.dat", fireball);
+  check(!result.ok && result.message.find("disc has to be open") != std::string::npos && cosmetics::assets().empty(),
+        "an effect mod needs the game disc, and says so");
+  g_disc_bytes = clean; g_disc_bytes.resize((clean.size() + 31) & ~size_t(31));
+  const uint32_t effects_at = (uint32_t)g_disc_bytes.size();
+  const auto effects = effect_dat("effMarioDataTable");
+  g_disc_bytes.insert(g_disc_bytes.end(), effects.begin(), effects.end());
+  g_disc_table["PlMr.dat"] = {0, (uint32_t)clean.size()};
+  g_disc_table["EfMrData.dat"] = {effects_at, (uint32_t)effects.size()};
+  const auto read_game = [&] {
+    auto fst = one_file_fst(0, (uint32_t)clean.size(), "PlMr.dat");
+    cosmetics::apply_to_fst(fst.data(), (uint32_t)fst.size());
+    std::vector<uint8_t> bytes(read_be32(fst.data() + 20));
+    if (cosmetics::read(0, 0, bytes.data(), (uint32_t)bytes.size()) != cosmetics::OverrideRead::Success) return clean;
+    return bytes;
+  };
+  const auto find = [&](const std::string& name) {
+    for (const auto& asset : cosmetics::assets()) if (asset.name == name) return asset;
+    return cosmetics::AssetInfo{};
+  };
+
+  result = import_as(L"files.zip", stored_zip({{"PlMr.dat", fireball}, {"screenshot_1.png", png(8, 8)}, {"screenshot_0.png", png(16, 9)}}));
+  auto asset = find("Fireball import");
+  check(result.ok && result.message.find("added and selected for Mario, Fireball (PlMr.dat)") != std::string::npos,
+        "a Nucleus effect ZIP is added and selected, and the message says where");
+  check(asset.kind == "effect_visual" && asset.scope == "fireball" && asset.character == "Mario" && asset.selected &&
+            asset.target_path == "PlMr.dat" && asset.id.rfind("effect-", 0) == 0,
+        "the effect goes in its fighter's fireball slot");
+  check(!asset.preview_path.empty() && read_file(fs::u8path(asset.preview_path)) == png(16, 9), "the mod's first screenshot is its picture");
+  check(read_game() == fireball, "the game reads the mod's fireball");
+  cosmetics::set_online_probe([] { return true; });
+  check(read_game() == fireball, "a fireball texture stays on online");
+  cosmetics::set_online_probe(nullptr);
+  asset = find("Fireball import");
+  check(asset.online_allowed && asset.online_message == "textures only", "the Mods tab says it stays on online");
+  const size_t count = cosmetics::assets().size();
+  result = import_as(L"files.zip", stored_zip({{"PlMr.dat", fireball}, {"screenshot_0.png", png(16, 9)}}));
+  check(result.ok && result.already_present && cosmetics::assets().size() == count, "the same effect imported again is one choice");
+
+  // A cape beside the fireball: two slots of one file, on together.
+  result = import_as(L"Red Cape.dat", cape);   // any name: the file says whose it is
+  asset = find("Red Cape");
+  check(result.ok && asset.scope == "cape" && asset.selected, "an effect DAT with any name finds its slot");
+  auto both = fireball;
+  std::copy(cape.begin() + 0x20 + cape_pixels, cape.begin() + 0x20 + cape_pixels + 64, both.begin() + 0x20 + cape_pixels);
+  check(read_game() == both, "a fireball and a cape from two mods are on together");
+  check(cosmetics::disable_target("PlMr.dat#fireball", &error) && read_game() == cape, "Vanilla turns off the fireball alone");
+  check(cosmetics::select_variant("PlMr.dat#fireball", find("Fireball import").id, &error) && read_game() == both,
+        "and it can be chosen again");
+  // A remade model makes the file longer, which cannot be combined with another effect of that file.
+  result = import_as(L"Remade.dat", remade);
+  check(result.ok && result.message.find("not selected") != std::string::npos &&
+            result.message.find("cannot be combined") != std::string::npos && !find("Remade").selected && read_game() == both,
+        "an effect that does not fit beside the chosen ones is added but not selected, and says why");
+  check(cosmetics::disable_target("PlMr.dat#cape", &error) &&
+            cosmetics::select_variant("PlMr.dat#fireball", find("Remade").id, &error) && read_game() == remade_file,
+        "a remade model is served on its own");
+  cosmetics::set_online_probe([] { return true; });
+  check(read_game() == remade_file && find("Remade").online_allowed, "and online, on the disc's own gameplay data");
+  cosmetics::set_online_probe(nullptr);
+
+  // Move sounds and effects share the file.
+  const uint32_t script = motions + 303 * 0x18;
+  auto sounds = clean; be32(sounds, 0x20 + script + 4, 0x12345678);
+  result = import_as(L"PlMr.dat", sounds);
+  check(result.ok && result.message.find("move sounds") != std::string::npos, "a fighter file with other move sounds still imports as sounds");
+  auto sounding = remade_file; be32(sounding, 0x20 + script + 4, 0x12345678);
+  check(read_game() == sounding, "a fighter's move sounds and its effect are on together");
+  check(cosmetics::disable_target("PlMr.dat#sounds", &error) && read_game() == remade_file, "turning the sounds off leaves the effect");
+  auto with_both = with_bytes(fireball, fireball_pixels, 64, 0x31); be32(with_both, 0x20 + script + 4, 0x0BADF00D);
+  result = import_as(L"Loud.dat", with_both);
+  check(result.ok && find("Loud").selected && result.message.find("move sounds") != std::string::npos,
+        "a file with both gives a choice of sounds and a choice of effect");
+  check(cosmetics::restore_vanilla(&error) && read_game() == clean, "Restore Vanilla turns the effects off");
+
+  // Enable project effects fills the effect slots and touches nothing else: move sounds and portraits have a
+  // '#' in their slot too, and an effect already chosen stays.
+  {
+    const auto chosen = [&](const std::string& id) {
+      for (const auto& item : cosmetics::assets()) if (item.id == id) return item.selected;
+      return false;
+    };
+    std::string sounds_id;
+    for (const auto& item : cosmetics::assets()) if (item.kind == "fighter_sound" && sounds_id.empty()) sounds_id = item.id;
+    const auto picture = import_as(L"PlMrBk.png", png(136, 188));
+    check(picture.ok && cosmetics::select_variant("PlMr.dat#sounds", sounds_id, &error) &&
+              cosmetics::select_variant("PlMr.dat#fireball", find("Loud").id, &error),
+          "a portrait, move sounds and the second fireball are chosen");
+    check(cosmetics::enable_project_effects(&error), "project effects are enabled");
+    check(chosen(sounds_id), "enabling effects keeps the chosen move sounds");
+    check(chosen(picture.asset_id), "enabling effects keeps the chosen portrait");
+    check(find("Loud").selected && !find("Fireball import").selected, "enabling effects keeps the effect already chosen");
+    check(find("Red Cape").selected, "enabling effects fills a slot with none chosen");
+    // A chosen effect whose file is gone gives way to the first one that works.
+    fs::remove_all(root / L"CosmeticMods" / L"assets" / fs::u8path(find("Loud").id), ec);
+    check(cosmetics::enable_project_effects(&error) && find("Fireball import").selected && !find("Loud").selected && chosen(sounds_id),
+          "an effect that is no longer valid is replaced by one that is");
+    check(cosmetics::restore_vanilla(&error), "the effects are off again");
+  }
+
+  // What is refused leaves the catalog as it was.
+  const size_t kept = cosmetics::assets().size();
+  const auto refused = [&](const wchar_t* name, const std::vector<uint8_t>& bytes, const char* words, const char* what) {
+    const auto r = import_as(name, bytes);
+    check(!r.ok && r.message.find(words) != std::string::npos && cosmetics::assets().size() == kept, what);
+    if (r.ok || r.message.find(words) == std::string::npos) std::fprintf(stderr, "  said: %s\n", r.message.c_str());
+  };
+  refused(L"PlMr.dat", std::vector<uint8_t>(fireball.begin(), fireball.begin() + 0x900), "damaged", "a truncated effect DAT is refused");
+  refused(L"PlMr.dat", {'h', 'i'}, "PlMr.dat", "a file that is no DAT is refused");
+  refused(L"cut.zip", stored_zip({{"PlMr.dat", std::vector<uint8_t>(fireball.begin(), fireball.begin() + 0x900)}}), "damaged",
+          "a ZIP with a truncated effect DAT is refused");
+  refused(L"same.zip", stored_zip({{"PlMr.dat", clean}}), "changes nothing", "a ZIP with the game's own file is refused");
+  refused(L"faster.zip", stored_zip({{"PlMr.dat", with_bytes(clean, moves + 0x40, 4, 0)}}), "changes no texture or item model",
+          "a ZIP with a gameplay mod is refused");
+  refused(L"luigi.dat", item_dat("ftDataLuigi", 314), "disc", "a fighter file the open disc does not have is refused");
+
+  // The effect files (Ef..Data.dat): any look offline; online by the rule they already had.
+  const auto changed = effect_dat("effMarioDataTable", 0xfc00, 0xc00, {0x100, 0x200, 0x300}, 7);
+  result = import_as(L"Sparks.zip", stored_zip({{"sparks/EfMrData.dat", changed}}));
+  asset = find("Sparks");
+  check(result.ok && asset.selected && asset.scope == "effects" && asset.target_path == "EfMrData.dat", "an effect file mod is added");
+  auto fst = one_file_fst(effects_at, (uint32_t)effects.size(), "EfMrData.dat");
+  cosmetics::apply_to_fst(fst.data(), (uint32_t)fst.size());
+  std::vector<uint8_t> bytes(effects.size());
+  check(cosmetics::read(effects_at, 0, bytes.data(), (uint32_t)bytes.size()) == cosmetics::OverrideRead::Success && bytes == changed,
+        "offline the effect file mod is served");
+  cosmetics::set_online_probe([] { return true; });
+  check(cosmetics::read(effects_at, 0, bytes.data(), (uint32_t)bytes.size()) != cosmetics::OverrideRead::Success ||
+            std::equal(effects.begin() + 4, effects.end(), bytes.begin() + 4),
+        "online an effect file that changes more than its look is the disc's own");
+  cosmetics::set_online_probe(nullptr);
+
+  // The catalog is read again: the effects are still there and still chosen.
+  cosmetics::configure((root / L"port-settings.ini").string());
+  check(find("Sparks").selected && find("Fireball import").kind == "effect_visual", "imported effects survive a restart");
+  g_disc_table.clear(); g_disc_bytes.clear();
+}
 int main(int argc, char** argv) {
   // A probe for a stage file pair (an original and a pack's copy): the full online verdict, then exit.
   // Usage: port_cosmetic_mods_test --stage <original> <skin> <disc file name>
@@ -871,6 +1100,8 @@ int main(int argc, char** argv) {
     g_disc_table.clear();
     g_disc_bytes.clear();
   }
+
+  test_standalone_effects(folder);
 
   const auto dat = fox_dat();
   {

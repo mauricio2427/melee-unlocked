@@ -1,7 +1,7 @@
 # Native cosmetic imports — v0.7
 
-The v0.7 Customize page imports costume DAT/ZIP files, standalone stage DAT/ZIP files, and
-Nucleus vault ZIPs. It shows supplied CSP or stage screenshot PNGs, marks the active selection,
+The v0.7 Customize page imports costume DAT/ZIP files, standalone stage DAT/ZIP files, effect
+DAT/ZIP files, and Nucleus vault ZIPs. It shows supplied CSP or stage screenshot PNGs, marks the active selection,
 and stages changes for the next launch. Tom Nook and Patched Plains Dream Land are local test
 fixtures; no mod or ISO is bundled with the build.
 
@@ -13,6 +13,48 @@ Fox's Fire Fox, Reflector, Laser, and Illusion have separate selections. Each se
 validated against the exact clean ISO; compatible byte changes are composed against that clean
 resource, and conflicting writes are rejected with the offset and variant names. Older profiles
 with a single effect choice per DAT migrate that choice to its move slot.
+
+### Effect mods
+
+An effect mod (a fireball, a blaster, a shine) is usually a whole copy of one of these disc files,
+alone or in the ZIP a site such as Nucleus serves:
+
+| File | What it holds | What is used of it |
+|---|---|---|
+| `Pl??.dat` | A fighter's data: attributes, move scripts and hitboxes, and the models of what the fighter throws or holds | Its textures and item models only (and Fox's and Falco's laser colors), laid into the disc's own file |
+| `Ef??Data.dat` | A fighter's effect models and particles | The whole file offline; online only if nothing but its look differs |
+| `EfCoData.dat` | The effects every fighter shares | Textures only |
+
+**Mods > Import / Refresh** takes the DAT or the ZIP. The file's own root says whose it is, so its name
+does not matter. The effect is compared with the game's file, so import it with your disc open (from the
+settings inside the game, or with `--iso` on the command line). It is added and selected at once, under
+**Effects**, its fighter and the part it changes (Fireball, Cape, Blaster...), with the ZIP's first PNG
+screenshot as its picture. Restart to apply it. **Vanilla** in that list turns it off, and so does
+**Restore Vanilla**. A name in the ZIP's `mod.json` is used; a ZIP called `files.zip` is listed as
+"Fireball import".
+
+Effects of different parts of one fighter can be on together, and with the fighter's move sounds. A file
+with other move sounds too gives both choices. An effect with a remade model makes the file longer and
+cannot be combined with another effect of the same file: it is added, not selected, and the message says so.
+
+**Enable project effects** chooses an effect for every slot that has one. An effect you already chose stays
+while it still validates, and your costumes, stages, move sounds and portraits are not touched.
+
+**The match stays the same.** A fighter's file is never taken as it is. A texture counts only when the
+file itself refers to its description and its pixels are a block of their own, which no move script or
+hitbox is. Whatever else the mod changed (damage, hitboxes, timing, speed) is left out, and the import
+says so. That is why these mods stay on online, against an opponent without them. An effect file with
+other particles draws other random numbers, so online the disc's own plays.
+
+Refused with a message, leaving the catalog as it was: a damaged or incomplete file, the game's own file
+unchanged, a fighter file with no texture or item model to show, and a file the open disc does not have.
+Kirby's copied abilities and the boss files are not supported.
+
+```powershell
+melee_source.exe --iso C:\Games\melee.iso --settings-path test\port-settings.ini --import-cosmetic files.zip --cosmetic-status
+```
+
+### Stages
 
 Stage replacements are checked against the exact ISO. Texture-only replacements and supported
 model replacements with matching gameplay data can remain active online. The model check preserves
@@ -416,11 +458,11 @@ effect or fighter DAT replacement.
 ## Deliberately unfinished
 
 - Structurally valid project stages use full DAT replacement in the shared profile. Effects remain
-  cosmetic-only through target-specific exact-ISO validation and safe materialization; arbitrary
-  fighter/effect DAT replacement remains unsupported.
+  cosmetic-only through target-specific exact-ISO validation and safe materialization: a fighter DAT
+  gives its textures and item models (see "Effect mods"), and using one whole remains unsupported.
 - Saved Nucleus project character import is implemented. Per the project-only scope decision,
   Nucleus-built ISO, xdelta, and `.ssbm` adapters are intentionally removed from the roadmap.
-  Stage/effect support accepts validated Nucleus project resources only. Menu-background support
+  Stages and effects are also accepted as single DATs and ZIPs. Menu-background support
   is deferred to the MP4 milestone and will remain project-bound; exported builds and code patches
   remain out of scope.
 - Profile changes are explicit Import/Refresh operations. There is no undocumented live Nucleus
